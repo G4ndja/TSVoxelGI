@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>netstandard2.1</TargetFramework>
+    <LangVersion>9.0</LangVersion>
+    <AssemblyName>TSVoxelGIprototipe</AssemblyName>
+    <RootNamespace>TSVoxelGIprototipe</RootNamespace>
+    <Version>0.1.0</Version>
+    <DebugType>portable</DebugType>
+    <Optimize>true</Optimize>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <CopyLocalLockFileAssemblies>false</CopyLocalLockFileAssemblies>
+    <MSBuildWarningsAsMessages>$(MSBuildWarningsAsMessages);MSB3277</MSBuildWarningsAsMessages>
+    <TaleSpireManagedDir Condition="'$(TaleSpireManagedDir)' == ''">$(MSBuildProgramFiles32)\Steam\steamapps\common\TaleSpire\TaleSpire_Data\Managed</TaleSpireManagedDir>
+    <GaleProfileDir Condition="'$(GaleProfileDir)' == ''">$(APPDATA)\com.kesomannen.gale\talespire\profiles\ModDevMain</GaleProfileDir>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="src/**/*.cs" />
+    <Reference Include="BepInEx" HintPath="$(GaleProfileDir)/BepInEx/core/BepInEx.dll" Private="false" />
+    <Reference Include="0Harmony" HintPath="$(GaleProfileDir)/BepInEx/core/0Harmony.dll" Private="false" />
+    <GameReference Include="Bouncyrock.TaleSpire.Runtime;Bouncyrock.TaleSpire.AssetManagement;Bouncyrock.TaleSpire.DataModel.Runtime;Bouncyrock.TaleSpire.CommonTypes;Bouncyrock.TaleSpire.Homeless.Runtime;Bouncyrock.TaleSpire.BounceTools.Runtime;Bouncyrock.BouncePackage.Runtime;Bouncyrock.BouncePackage.TaleSpire.Runtime;Bouncyrock.TaleSpire.3rdParty.Runtime;BounceCore;Unity.Collections;Unity.Mathematics;UnityEngine;UnityEngine.CoreModule;UnityEngine.AssetBundleModule;UnityEngine.IMGUIModule;UnityEngine.InputLegacyModule;UnityEngine.TextRenderingModule;UnityEngine.UI;UnityEngine.UIModule;Unity.TextMeshPro" />
+    <Reference Include="@(GameReference)" HintPath="$(TaleSpireManagedDir)/%(Identity).dll" Private="false" />
+    <EmbeddedResource Include="shader/tsvoxelgi.bundle" LogicalName="TSVoxelGIprototipe.Shader" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,222 @@
+#pragma kernel CSClearVoxels
+#pragma kernel CSCullToVoxelVolume
+#pragma kernel CSBuildCoarseGrid
+#pragma kernel CSInjectGBufferAlbedo
+
+#include "TSVoxelGICommon.hlsl"
+
+// =============================================================================
+// 1. Clear Voxel Buffers
+// =============================================================================
+RWStructuredBuffer<uint> _TSVGI_VoxelBitsRW;
+RWStructuredBuffer<uint> _TSVGI_CoarseGridRW;
+RWStructuredBuffer<uint> _TSVGI_VoxelAlbedoRW;
+
+[numthreads(256, 1, 1)]
+void CSClearVoxels(uint3 id : SV_DispatchThreadID)
+{
+    uint idx = id.x;
+    if (idx < (TSVGI_VOXEL_COUNT / 32u))
+        _TSVGI_VoxelBitsRW[idx] = 0u;
+    if (idx < (TSVGI_COARSE_X * TSVGI_COARSE_Y * TSVGI_COARSE_Z))
+        _TSVGI_CoarseGridRW[idx] = 0u;
+    if (idx < TSVGI_VOXEL_COUNT)
+        _TSVGI_VoxelAlbedoRW[idx] = 0u;
+}
+
+// =============================================================================
+// 2. TaleSpire ZoneGpuState.Cull -> Single-Pass Voxel Volume Indirect Args
+// =============================================================================
+struct CullingWorkgroupData
+{
+    uint Count;
+    uint IdOffset;
+    uint MeshRendererIndex;
+    uint OptionsMask;
+};
+
+struct ZoneBounds
+{
+    float3 Center;
+    float3 Extents;
+};
+
+struct PlaceableGpuIdentifier
+{
+    uint ShaderStateId;
+    uint Data1;
+    uint Data2;
+};
+
+struct ShaderState
+{
+    float PrimaryAnimTimeOffset;
+    float AdditiveAnimTimeOffset;
+    uint PackedState0;
+    uint PackedState1;
+};
+
+struct InstanceMatrix
+{
+    float4 Col0;
+    float4 Col1;
+    float4 Col2;
+    float4 Col3;
+};
+
+// Bound by TaleSpire's ZoneGpuState.Cull(kernelId, compute, null)
+StructuredBuffer<InstanceMatrix> TS_Zone_TransformBuffer;
+StructuredBuffer<ZoneBounds> TS_Zone_BoundsBuffer;
+StructuredBuffer<PlaceableGpuIdentifier> TS_Zone_Identifiers;
+StructuredBuffer<CullingWorkgroupData> TS_Zone_CullingWorkgroupData;
+
+// Bound by our Voxelizer
+StructuredBuffer<uint> TS_Zone_AssetMeshRendererOffsetBuffer;
+StructuredBuffer<ShaderState> TS_Zone_ShaderStateBuffer;
+RWStructuredBuffer<InstanceMatrix> TS_Zone_MasterTransformBuffer;
+RWBuffer<int> TS_Zone_Draw_IndirectArgsBuffer;
+
+float4 _TSVGI_CullMin; // xyz = voxel grid world min
+float4 _TSVGI_CullMax; // xyz = voxel grid world max
+
+[numthreads(64, 1, 1)]
+void CSCullToVoxelVolume(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID, uint3 dispatchThreadId : SV_DispatchThreadID)
+{
+    CullingWorkgroupData wg = TS_Zone_CullingWorkgroupData[groupId.x];
+    if (groupThreadId.x >= wg.Count)
+        return;
+
+    // Skip non-shadow-casting subassets (decals, tiny foliage, transparent props)
+    if ((wg.OptionsMask & 1u) == 0u)
+        return;
+
+    uint idx = dispatchThreadId.x - wg.IdOffset;
+    InstanceMatrix m = TS_Zone_TransformBuffer[idx];
+
+    // TaleSpire marks deleted/inactive instances with NaN in Col0.x
+    if (!(m.Col0.x == m.Col0.x))
+        return;
+
+    // Skip GM Hide Volume hidden placeables; KEEP HeightHidePlane cut roofs so interiors stay occluded!
+    uint stateId = TS_Zone_Identifiers[idx].ShaderStateId;
+    uint packed0 = TS_Zone_ShaderStateBuffer[stateId].PackedState0;
+    if ((packed0 & 3u) != 0u)
+        return;
+
+    // Exact AABB vs Voxel Volume intersection
+    ZoneBounds b = TS_Zone_BoundsBuffer[idx];
+    float3 bMin = b.Center - b.Extents;
+    float3 bMax = b.Center + b.Extents;
+    if (any(bMax < _TSVGI_CullMin.xyz) || any(bMin > _TSVGI_CullMax.xyz))
+        return;
+
+    uint meshIdx = wg.MeshRendererIndex;
+    uint baseOffset = TS_Zone_AssetMeshRendererOffsetBuffer[meshIdx];
+    uint argIndex = meshIdx * 5u + 1u;
+
+    int slot;
+    InterlockedAdd(TS_Zone_Draw_IndirectArgsBuffer[argIndex], 1, slot);
+    TS_Zone_MasterTransformBuffer[baseOffset + (uint)slot] = m;
+}
+
+// =============================================================================
+// 3. Build 4x4x4 Coarse Occupancy Grid (32x16x32) for Fast DDA Empty-Space Skip
+// =============================================================================
+StructuredBuffer<uint> _TSVGI_VoxelBitsRO;
+
+[numthreads(4, 4, 4)]
+void CSBuildCoarseGrid(uint3 coarseId : SV_DispatchThreadID)
+{
+    if (coarseId.x >= TSVGI_COARSE_X || coarseId.y >= TSVGI_COARSE_Y || coarseId.z >= TSVGI_COARSE_Z)
+        return;
+
+    int3 baseCell = int3(coarseId) * 4;
+    uint anyOccupied = 0u;
+
+    [loop]
+    for (int dy = 0; dy < 4 && anyOccupied == 0u; ++dy)
+    {
+        [loop]
+        for (int dz = 0; dz < 4 && anyOccupied == 0u; ++dz)
+        {
+            // 4 contiguous X voxels live inside a single 32-bit word (since baseCell.x is multiple of 4)
+            uint flat0 = VoxelFlatIndex(int3(baseCell.x, baseCell.y + dy, baseCell.z + dz));
+            uint word = _TSVGI_VoxelBitsRO[flat0 >> 5];
+            uint nibble = (word >> (flat0 & 31u)) & 15u;
+            if (nibble != 0u)
+                anyOccupied = 1u;
+        }
+    }
+
+    _TSVGI_CoarseGridRW[CoarseFlatIndex(int3(coarseId))] = anyOccupied;
+}
+
+// =============================================================================
+// 4. Quarter-Res G-Buffer Surface Cache Feedback (Exact Albedo Injection)
+// =============================================================================
+Texture2D<float4> _TSVGI_CameraDepthTex;
+Texture2D<float4> _TSVGI_GBuffer0Tex;
+Texture2D<float4> _TSVGI_GBuffer2Tex;
+
+float4x4 _TSVGI_FeedbackInvViewProj;
+float4 _TSVGI_GridOriginSize;   // xyz = grid min, w = voxelSize
+uint4 _TSVGI_ScreenParams;      // xy = screen W,H; z = stride (e.g. 4); w = frameJitter (0..15)
+
+[numthreads(8, 8, 1)]
+void CSInjectGBufferAlbedo(uint3 id : SV_DispatchThreadID)
+{
+    uint stride = max(_TSVGI_ScreenParams.z, 1u);
+    uint jitter = _TSVGI_ScreenParams.w;
+    uint2 offset = uint2(jitter % stride, (jitter / stride) % stride);
+    uint2 px = id.xy * stride + offset;
+
+    if (px.x >= _TSVGI_ScreenParams.x || px.y >= _TSVGI_ScreenParams.y)
+        return;
+
+    float depth = _TSVGI_CameraDepthTex.Load(int3(px, 0)).r;
+    // Reversed-Z on D3D11: far sky is near 0
+    if (depth <= 1e-6 || depth >= 0.999999)
+        return;
+
+    float2 uv = (float2(px) + 0.5) / float2(_TSVGI_ScreenParams.xy);
+    float2 ndc = uv * 2.0 - 1.0;
+
+    float4 worldH = mul(_TSVGI_FeedbackInvViewProj, float4(ndc, depth, 1.0));
+    float3 worldPos = worldH.xyz * rcp(worldH.w);
+
+    float3 gNormal = _TSVGI_GBuffer2Tex.Load(int3(px, 0)).rgb * 2.0 - 1.0;
+    float nLen = length(gNormal);
+    float3 N = nLen > 1e-4 ? gNormal * rcp(nLen) : float3(0.0, 1.0, 0.0);
+
+    float3 albedo = _TSVGI_GBuffer0Tex.Load(int3(px, 0)).rgb;
+
+    float voxelSize = _TSVGI_GridOriginSize.w;
+    float invVoxelSize = rcp(voxelSize);
+
+    // Nudge slightly inward into solid surface so the surface's owning voxel gets painted
+    int3 cell = int3(floor((worldPos - N * (0.28 * voxelSize) - _TSVGI_GridOriginSize.xyz) * invVoxelSize));
+    bool found = false;
+    if (IsCellInBounds(cell))
+    {
+        uint flat = VoxelFlatIndex(cell);
+        if ((_TSVGI_VoxelBitsRO[flat >> 5] & (1u << (flat & 31u))) != 0u)
+            found = true;
+    }
+
+    if (!found)
+    {
+        cell = int3(floor((worldPos - _TSVGI_GridOriginSize.xyz) * invVoxelSize));
+        if (IsCellInBounds(cell))
+        {
+            uint flat = VoxelFlatIndex(cell);
+            if ((_TSVGI_VoxelBitsRO[flat >> 5] & (1u << (flat & 31u))) != 0u)
+                found = true;
+        }
+    }
+
+    if (found)
+    {
+        uint flat = VoxelFlatIndex(cell);
+        _TSVGI_VoxelAlbedoRW[flat] = PackAlbedoConfidence(albedo, 255u);
+    }
+}
