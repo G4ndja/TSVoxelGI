@@ -16,7 +16,7 @@ Replaces TaleSpire's flat uniform ambient fill with real-time world-space bounce
 - **Prototype Debug Controls**: Includes instant `Hold: Before` comparison, `GI Only` and `Voxels` debug views, and a bilingual `EN / RU` UI.
 
 ### Controls
-- **`F6`** — Open or close the `TSVoxelGI Prototype` menu (rebindable via your mod manager's Config editor).
+- **`F8`** (or the **Voxel GI** icon on TaleSpire's right-side dock) — Open or close the `TSVoxelGI Prototype` menu (rebindable via your mod manager's Config editor).
 - **`Esc`** — Close the menu.
 - **Right-Click on any slider** — Reset that slider to its default value.
 
@@ -39,7 +39,7 @@ Replaces TaleSpire's flat uniform ambient fill with real-time world-space bounce
 - **Инструменты прототипа**: кнопка сравнения `Удерж.: До`, режимы отладки `Только GI` и `Воксели`, двуязычный интерфейс `EN / RU`.
 
 ### Управление
-- **`F6`** — Открыть / закрыть окно `TSVoxelGI Prototype` (клавиша переназначается в Config editor менеджера модов).
+- **`F8`** (или иконка **Воксельный GI** на правой боковой панели TaleSpire) — Открыть / закрыть окно `TSVoxelGI Prototype` (клавиша переназначается в Config editor менеджера модов).
 - **`Esc`** — Закрыть окно.
 - **ПКМ по любому ползунку** — Сбросить параметр на значение по умолчанию.
 

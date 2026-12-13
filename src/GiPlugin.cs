@@ -18,11 +18,12 @@ namespace TSVoxelGIprototipe
     {
         public const string PluginGuid = "com.g4ndja.tsvoxelgiprototipe";
         public const string PluginName = "TSVoxelGIprototipe";
-        public const string PluginVersion = "0.1.0";
+        public const string PluginVersion = "0.2.0";
 
         private const float ConfigSaveDebounceSeconds = 0.4f;
 
         private ConfigEntry<KeyCode> _toggleKey;
+        private ConfigEntry<bool> _migratedFromF6;
         private ConfigEntry<string> _cfgLanguage;
         private ConfigEntry<float> _cfgWindowX;
         private ConfigEntry<float> _cfgWindowY;
@@ -45,6 +46,7 @@ namespace TSVoxelGIprototipe
         private GiState _state;
         private DdgiRenderer _renderer;
         private GiWindow _window;
+        private DockButtonHost _dockButton;
         private LoginModBadge _loginBadge;
 
         private bool _configDirty;
@@ -68,6 +70,7 @@ namespace TSVoxelGIprototipe
 
             _renderer = new DdgiRenderer(Logger);
             _window = new GiWindow(_state, SaveStateToConfig, () => _renderer?.ForceRebuild());
+            _dockButton = new DockButtonHost(ToggleWindow, () => _state != null && _state.Russian, Logger);
 
             useGUILayout = false;
             Logger.LogInfo($"{PluginName} v{PluginVersion} initialized (hotkey: {_toggleKey.Value}).");
@@ -75,7 +78,15 @@ namespace TSVoxelGIprototipe
 
         private void BindConfig()
         {
-            _toggleKey = Config.Bind("General", "ToggleKey", KeyCode.F6, "Hotkey to open/close the Voxel-DDGI prototype window.");
+            _toggleKey = Config.Bind("General", "ToggleKey", KeyCode.F8, "Hotkey to open/close the Voxel-DDGI prototype window.");
+            _migratedFromF6 = Config.Bind("General", "MigratedHotkeyFromF6", false, "Internal one-time migration moving default hotkey off TaleSpire's F6 Photo Mode.");
+            if (!_migratedFromF6.Value)
+            {
+                if (_toggleKey.Value == KeyCode.F6)
+                    _toggleKey.Value = KeyCode.F8;
+                _migratedFromF6.Value = true;
+            }
+
             _cfgLanguage = Config.Bind("General", "Language", "EN", new ConfigDescription("UI language (EN or RU).", new AcceptableValueList<string>("EN", "RU")));
             _cfgWindowX = Config.Bind("UI", "WindowX", -1f, "Saved window X position (-1 = default left-center).");
             _cfgWindowY = Config.Bind("UI", "WindowY", -1f, "Saved window Y position (-1 = default left-center).");
@@ -88,14 +99,14 @@ namespace TSVoxelGIprototipe
             _cfgTorchBounce = Config.Bind("GI", "TorchBounce", 1.50f, new ConfigDescription("Point/spot light (torches & TSDynamicLights) bounce intensity.", new AcceptableValueRange<float>(0f, 3f)));
             _cfgMultiBounce = Config.Bind("GI", "MultiBounce", 0.72f, new ConfigDescription("Recursive multi-bounce feedback factor.", new AcceptableValueRange<float>(0f, 0.90f)));
 
-            _cfgHysteresis = Config.Bind("DDGI", "Hysteresis", 0.92f, new ConfigDescription("Temporal smoothing factor for probes.", new AcceptableValueRange<float>(0.60f, 0.97f)));
+            _cfgHysteresis = Config.Bind("DDGI", "Hysteresis", 0.94f, new ConfigDescription("Time-normalized temporal stability factor for probes.", new AcceptableValueRange<float>(0.60f, 0.97f)));
             _cfgNormalBias = Config.Bind("DDGI", "NormalBias", 0.25f, new ConfigDescription("Surface normal bias to prevent self-shadowing leaks.", new AcceptableValueRange<float>(0.05f, 0.60f)));
             _cfgViewBias = Config.Bind("DDGI", "ViewBias", 0.12f, new ConfigDescription("Camera view bias for grazing surfaces.", new AcceptableValueRange<float>(0f, 0.40f)));
             _cfgProbeSpacing = Config.Bind("DDGI", "ProbeSpacing", 2.0f, new ConfigDescription("Distance between adjacent probes in meters.", new AcceptableValueList<float>(1.5f, 2.0f, 2.5f)));
             _cfgProbesPerFrame = Config.Bind("DDGI", "ProbesPerFrame", 384, new ConfigDescription("Round-robin probe updates per frame.", new AcceptableValueList<int>(192, 384, 768)));
             _cfgRaysPerProbe = Config.Bind("DDGI", "RaysPerProbe", 48, new ConfigDescription("Spherical Fibonacci rays traced per updated probe.", new AcceptableValueList<int>(32, 48, 64)));
             _cfgProbeRelocation = Config.Bind("DDGI", "ProbeRelocation", true, "Nudge probes trapped inside solid geometry into open air.");
-            _cfgGBufferAlbedo = Config.Bind("DDGI", "GBufferAlbedoFeedback", true, "Continuously refine voxel surface colors from the live G-Buffer.");
+            _cfgGBufferAlbedo = Config.Bind("DDGI", "GBufferAlbedoFeedback", true, "Continuously refine voxel surface colors & direct/emissive radiance from the live G-Buffer.");
         }
 
         private void ApplyConfigToState()
@@ -165,9 +176,17 @@ namespace TSVoxelGIprototipe
                 _window?.SyncWindowPosFromState();
         }
 
+        private void ToggleWindow()
+        {
+            if (_window == null) return;
+            _window.IsOpen = !_window.IsOpen;
+            useGUILayout = _window.IsOpen;
+        }
+
         private void LateUpdate()
         {
             HandleHotkey();
+            _dockButton?.Tick();
             useGUILayout = _window != null && _window.IsOpen;
 
             if (_configDirty && Time.unscaledTime >= _nextConfigSaveTime)
@@ -187,7 +206,6 @@ namespace TSVoxelGIprototipe
             if (!Input.GetKeyDown(_toggleKey.Value))
                 return;
 
-            // Ignore when modifiers are held or player is typing in an input field
             if (Input.GetKey(KeyCode.LeftControl) || Input.GetKey(KeyCode.RightControl) ||
                 Input.GetKey(KeyCode.LeftAlt) || Input.GetKey(KeyCode.RightAlt) ||
                 Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift))
@@ -196,8 +214,7 @@ namespace TSVoxelGIprototipe
             if (IsTypingInUi())
                 return;
 
-            _window.IsOpen = !_window.IsOpen;
-            useGUILayout = _window.IsOpen;
+            ToggleWindow();
         }
 
         private static bool IsTypingInUi()
@@ -229,6 +246,8 @@ namespace TSVoxelGIprototipe
                 try { Config.Save(); } catch { }
             }
 
+            _dockButton?.Dispose();
+            _dockButton = null;
             _window?.Dispose();
             _window = null;
             _renderer?.Dispose();

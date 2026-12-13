@@ -20,8 +20,8 @@ Shader "Hidden/TSVoxelGI/Pipeline"
             struct InstanceMatrix { float4 Col0; float4 Col1; float4 Col2; float4 Col3; };
             StructuredBuffer<InstanceMatrix> TS_Zone_MasterTransformBuffer;
             int TS_Zone_AssetMeshRendererOffset;
-            float4 _TSVGI_GridOriginSize; // xyz = min, w = voxelSize
-            float4 _TSVGI_MeshAlbedo;     // rgb = linear fallback albedo
+            float4 _TSVGI_GridOriginSize;
+            float4 _TSVGI_MeshAlbedo;
 
             RWStructuredBuffer<uint> _TSVGI_VoxelBitsUAV : register(u1);
             RWStructuredBuffer<uint> _TSVGI_VoxelAlbedoUAV : register(u2);
@@ -50,7 +50,6 @@ Shader "Hidden/TSVoxelGI/Pipeline"
                 {
                     uint flat = VoxelFlatIndex(cell);
                     InterlockedOr(_TSVGI_VoxelBitsUAV[flat >> 5], 1u << (flat & 31u));
-                    // Confidence = 1 so live G-Buffer feedback (confidence = 255) always wins
                     InterlockedMax(_TSVGI_VoxelAlbedoUAV[flat], PackAlbedoConfidence(_TSVGI_MeshAlbedo.rgb, 1u));
                 }
                 return 0;
@@ -162,8 +161,6 @@ Shader "Hidden/TSVoxelGI/Pipeline"
 
         // =====================================================================
         // Pass 3: Deferred DDGI Composite (CameraEvent.AfterFinalPass)
-        // Compatible with TSDynamicLights (AfterFinalPass), TSDynamicWeather
-        // (BeforeForwardAlpha), TSDynamicFoV (AfterForwardAlpha), TSCustomLut (PPv2).
         // =====================================================================
         Pass
         {
@@ -187,6 +184,7 @@ Shader "Hidden/TSVoxelGI/Pipeline"
             StructuredBuffer<float4> _TSVGI_ProbeStates;
             StructuredBuffer<uint> _TSVGI_VoxelBits;
             StructuredBuffer<uint> _TSVGI_VoxelAlbedo;
+            StructuredBuffer<uint> _TSVGI_VoxelDirectRad;
 
             float4x4 _TSVGI_InvViewProj;
             float4 _TSVGI_GridOriginSize;
@@ -259,7 +257,7 @@ Shader "Hidden/TSVoxelGI/Pipeline"
                     return sceneSample;
                 N *= rcp(nLen);
 
-                // Debug Mode 2: Voxel Grid Visualization
+                // Debug Mode 2: Voxel Grid + Live Surface Cache Visualization
                 if (debugMode == 2)
                 {
                     float voxelSize = _TSVGI_GridOriginSize.w;
@@ -268,17 +266,30 @@ Shader "Hidden/TSVoxelGI/Pipeline"
                         return float4(sceneSample.rgb * 0.25, sceneSample.a);
                     uint flat = VoxelFlatIndex(cell);
                     bool solid = (_TSVGI_VoxelBits[flat >> 5] & (1u << (flat & 31u))) != 0u;
+                    if (!solid)
+                    {
+                        cell = int3(floor((worldPos - _TSVGI_GridOriginSize.xyz) / voxelSize));
+                        if (IsCellInBounds(cell))
+                        {
+                            flat = VoxelFlatIndex(cell);
+                            solid = (_TSVGI_VoxelBits[flat >> 5] & (1u << (flat & 31u))) != 0u;
+                        }
+                    }
                     float3 gridLines = frac((worldPos - _TSVGI_GridOriginSize.xyz) / voxelSize);
-                    float edge = any(gridLines < 0.06) || any(gridLines > 0.94) ? 0.25 : 0.0;
+                    float edge = any(gridLines < 0.05) || any(gridLines > 0.95) ? 0.14 : 0.0;
                     if (solid)
                     {
                         float3 vAlb = UnpackAlbedo(_TSVGI_VoxelAlbedo[flat]);
-                        return float4(lerp(vAlb, float3(0.2, 0.9, 0.4), 0.22) + edge, sceneSample.a);
+                        float3 vDir;
+                        uint stamp;
+                        bool hasDir = UnpackDirectRadiance(_TSVGI_VoxelDirectRad[flat], vDir, stamp);
+                        float3 vis = hasDir ? (vAlb * 0.35 + vDir * 0.85) : vAlb;
+                        return float4(vis + edge, sceneSample.a);
                     }
-                    return float4(sceneSample.rgb * 0.35 + float3(0.35, 0.05, 0.05) + edge * 0.5, sceneSample.a);
+                    return float4(sceneSample.rgb * 0.25 + float3(0.25, 0.03, 0.03) + edge * 0.5, sceneSample.a);
                 }
 
-                // Smooth fade near probe volume borders so transition back to vanilla is seamless
+                // Smooth fade near probe volume borders
                 float3 volMin = _TSVGI_ProbeOrigin.xyz;
                 float3 volExtent = float3(TSVGI_PROBE_X - 1, TSVGI_PROBE_Y - 1, TSVGI_PROBE_Z - 1) * _TSVGI_ProbeSpacing.xyz;
                 float3 volMax = volMin + volExtent;
@@ -297,16 +308,165 @@ Shader "Hidden/TSVoxelGI/Pipeline"
                     _TSVGI_IrradianceAtlas, _TSVGI_DistanceAtlas, sampler_TSVGI_IrradianceAtlas,
                     _TSVGI_ProbeStates);
 
-                // Debug Mode 1: Raw Irradiance Only
                 if (debugMode == 1)
                     return float4(giIrr * _TSVGI_CompositeParams.x * edgeFade, sceneSample.a);
 
-                // Analytically replace TaleSpire's flat vanilla ambient with real occluded Voxel-DDGI
                 float3 vanillaAmb = EvalAnalyticalAmbient(N, _TSVGI_VanillaSky.rgb, _TSVGI_VanillaEquator.rgb, _TSVGI_VanillaGround.rgb);
                 float3 directEst = max(0.0, sceneSample.rgb - vanillaAmb * albedo * ao * (_TSVGI_CompositeParams.y * edgeFade));
                 float3 giContrib = giIrr * albedo * ao * (_TSVGI_CompositeParams.x * edgeFade);
 
                 return float4(directEst + giContrib, sceneSample.a);
+            }
+            ENDCG
+        }
+
+        // =====================================================================
+        // Pass 4: Quarter-Res G-Buffer Surface Cache Feedback (Pixel Shader!)
+        // Reads guaranteed-bound _CameraDepthTexture, GBuffer0/2, and pre-GI
+        // _TSVGI_SceneCopy -> writes exact Albedo (u1) & Direct/Emissive Rad (u2).
+        // Zero _CameraDepthTexture compute binding errors, captures green grass
+        // AND fake fireplace/torch flames automatically!
+        // =====================================================================
+        Pass
+        {
+            Name "GBUFFER_FEEDBACK"
+            Cull Off ZWrite Off ZTest Always ColorMask 0
+            CGPROGRAM
+            #pragma target 5.0
+            #pragma vertex FbVert
+            #pragma fragment FbFrag
+            #include "UnityCG.cginc"
+            #include "TSVoxelGICommon.hlsl"
+
+            UNITY_DECLARE_DEPTH_TEXTURE(_CameraDepthTexture);
+            sampler2D _CameraGBufferTexture0;
+            sampler2D _CameraGBufferTexture2;
+            sampler2D _TSVGI_SceneCopy;
+
+            StructuredBuffer<uint> _TSVGI_VoxelBits;
+            RWStructuredBuffer<uint> _TSVGI_VoxelAlbedoUAV : register(u1);
+            RWStructuredBuffer<uint> _TSVGI_VoxelDirectRadUAV : register(u2);
+
+            float4x4 _TSVGI_InvViewProj;
+            float4 _TSVGI_GridOriginSize;
+            float4 _TSVGI_VanillaSky;
+            float4 _TSVGI_VanillaEquator;
+            float4 _TSVGI_VanillaGround;
+            float4 _TSVGI_FeedbackParams; // xy = sub-pixel uv jitter offset, z = currentTick (1..255), w = unused
+
+            struct v2f
+            {
+                float4 pos : SV_POSITION;
+                float2 uv  : TEXCOORD0;
+                float2 ndc : TEXCOORD1;
+            };
+
+            v2f FbVert(uint id : SV_VertexID)
+            {
+                const float2 corners[6] = {
+                    float2(0, 0), float2(0, 1), float2(1, 0),
+                    float2(1, 0), float2(0, 1), float2(1, 1)
+                };
+                float2 uv = corners[id];
+                float2 ndc = uv * 2.0 - 1.0;
+
+                v2f o;
+                o.pos = float4(ndc.x, ndc.y * _ProjectionParams.x, 0.0, 1.0);
+                o.uv = uv;
+                o.ndc = ndc;
+                return o;
+            }
+
+            bool TryFindSolidCell(float3 wp, float3 N, float voxelSize, out int3 cell)
+            {
+                float invV = rcp(voxelSize);
+                float3 g0 = _TSVGI_GridOriginSize.xyz;
+
+                // 1. Slightly inward along -N (standard wall/floor surface)
+                cell = int3(floor((wp - N * (0.25 * voxelSize) - g0) * invV));
+                if (IsCellInBounds(cell))
+                {
+                    uint f = VoxelFlatIndex(cell);
+                    if ((_TSVGI_VoxelBits[f >> 5] & (1u << (f & 31u))) != 0u) return true;
+                }
+
+                // 2. Exact surface position
+                cell = int3(floor((wp - g0) * invV));
+                if (IsCellInBounds(cell))
+                {
+                    uint f = VoxelFlatIndex(cell);
+                    if ((_TSVGI_VoxelBits[f >> 5] & (1u << (f & 31u))) != 0u) return true;
+                }
+
+                // 3. Deeper inward along -N (handles flat floor tiles resting right on a voxel seam)
+                cell = int3(floor((wp - N * (0.65 * voxelSize) - g0) * invV));
+                if (IsCellInBounds(cell))
+                {
+                    uint f = VoxelFlatIndex(cell);
+                    if ((_TSVGI_VoxelBits[f >> 5] & (1u << (f & 31u))) != 0u) return true;
+                }
+
+                return false;
+            }
+
+            float4 FbFrag(v2f i) : SV_Target
+            {
+                float2 sampleUv = saturate(i.uv + _TSVGI_FeedbackParams.xy);
+                float rawDepth = SAMPLE_DEPTH_TEXTURE(_CameraDepthTexture, sampleUv);
+                #if defined(UNITY_REVERSED_Z)
+                    if (rawDepth <= 1e-6) return 0;
+                #else
+                    if (rawDepth >= 0.999999) return 0;
+                #endif
+
+                float2 ndc = sampleUv * 2.0 - 1.0;
+                #if !defined(UNITY_REVERSED_Z)
+                    rawDepth = lerp(UNITY_NEAR_CLIP_VALUE, 1.0, rawDepth);
+                #endif
+                float4 worldH = mul(_TSVGI_InvViewProj, float4(ndc, rawDepth, 1.0));
+                float3 worldPos = worldH.xyz * rcp(worldH.w);
+
+                float4 gb0 = tex2D(_CameraGBufferTexture0, sampleUv);
+                float4 gb2 = tex2D(_CameraGBufferTexture2, sampleUv);
+                float3 N = gb2.rgb * 2.0 - 1.0;
+                float nLen = length(N);
+                if (nLen < 1e-4) return 0;
+                N *= rcp(nLen);
+
+                float voxelSize = _TSVGI_GridOriginSize.w;
+                int3 cell;
+                if (!TryFindSolidCell(worldPos, N, voxelSize, cell))
+                    return 0;
+
+                uint flat = VoxelFlatIndex(cell);
+
+                // 1. Write exact G-Buffer Albedo (confidence 255)
+                float3 albedo = gb0.rgb;
+                _TSVGI_VoxelAlbedoUAV[flat] = PackAlbedoConfidence(albedo, 255u);
+
+                // 2. Extract pre-GI direct + emissive radiance from _TSVGI_SceneCopy (zero GI feedback loop!)
+                float3 sceneCol = tex2D(_TSVGI_SceneCopy, sampleUv).rgb;
+                float3 vanillaAmb = EvalAnalyticalAmbient(N, _TSVGI_VanillaSky.rgb, _TSVGI_VanillaEquator.rgb, _TSVGI_VanillaGround.rgb);
+                float3 directRad = max(0.0, sceneCol - vanillaAmb * albedo * gb0.a);
+
+                uint curTick = (uint)clamp(_TSVGI_FeedbackParams.z, 1.0, 255.0);
+                // Smoothly keep bright direct/emissive hotspots (like fireplace stones) while still updating across ticks
+                uint prevPacked = _TSVGI_VoxelDirectRadUAV[flat];
+                float3 prevRad;
+                uint prevStamp;
+                if (UnpackDirectRadiance(prevPacked, prevRad, prevStamp) && prevStamp == curTick)
+                {
+                    // Same tick: keep the brighter sample inside this 0.5m voxel (captures hearth glow & sunlit grass cleanly)
+                    directRad = max(prevRad, directRad);
+                }
+                else if (prevStamp != 0u)
+                {
+                    // New tick: smooth temporal EMA across ticks so flickering flames & shadows don't pop
+                    directRad = lerp(prevRad, directRad, 0.35);
+                }
+
+                _TSVGI_VoxelDirectRadUAV[flat] = PackDirectRadiance(directRad, curTick);
+                return 0;
             }
             ENDCG
         }

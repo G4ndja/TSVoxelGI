@@ -20,7 +20,7 @@ namespace TSVoxelGIprototipe
         public float TorchBounce = 1.50f;
         public float MultiBounce = 0.72f;
 
-        public float Hysteresis = 0.92f;
+        public float Hysteresis = 0.94f;
         public float NormalBias = 0.25f;
         public float ViewBias = 0.12f;
         public float ProbeSpacing = 2.0f;
@@ -36,6 +36,7 @@ namespace TSVoxelGIprototipe
 
         // Live runtime telemetry (display only)
         public int NativeLightCount;
+        public int SceneLightCount;
         public int DynamicLightCount;
         public int TotalActiveLights;
         public int VoxelizedZoneCount;
@@ -52,7 +53,7 @@ namespace TSVoxelGIprototipe
             SunBounce = 1.25f;
             TorchBounce = 1.50f;
             MultiBounce = 0.72f;
-            Hysteresis = 0.92f;
+            Hysteresis = 0.94f;
             NormalBias = 0.25f;
             ViewBias = 0.12f;
             ProbeSpacing = 2.0f;

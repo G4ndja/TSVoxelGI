@@ -134,9 +134,10 @@ namespace TSVoxelGIprototipe
             bool ru = _state.Russian;
             bool changed = false;
 
-            // Header bar (draggable)
+            // Header bar (draggable) — always balance BeginHorizontal/EndHorizontal before returning!
+            bool closeClicked = false;
             GUILayout.BeginHorizontal();
-            GUILayout.Label("TSVoxelGI Prototype", _titleStyle);
+            GUILayout.Label("TSVoxelGI Prototype", _titleStyle, GUILayout.Height(22f));
             GUILayout.FlexibleSpace();
             if (GUILayout.Button(ru ? "RU" : "EN", _btnStyle, GUILayout.Width(34f), GUILayout.Height(22f)))
             {
@@ -145,11 +146,16 @@ namespace TSVoxelGIprototipe
             }
             if (GUILayout.Button("×", _btnStyle, GUILayout.Width(24f), GUILayout.Height(22f)))
             {
+                closeClicked = true;
+            }
+            GUILayout.EndHorizontal();
+
+            if (closeClicked)
+            {
                 IsOpen = false;
                 GUI.DragWindow(new Rect(0, 0, 10000, 26));
                 return;
             }
-            GUILayout.EndHorizontal();
 
             GUILayout.Space(6f);
 
@@ -249,7 +255,7 @@ namespace TSVoxelGIprototipe
                 changed |= DrawFloatChip("2.5", 2.5f, ref _state.ProbeSpacing);
                 GUILayout.EndHorizontal();
 
-                changed |= DrawSlider(ru ? "Гистерезис" : "Hysteresis", ref _state.Hysteresis, 0.60f, 0.97f, 0.92f, "F2");
+                changed |= DrawSlider(ru ? "Стабильность" : "Stability", ref _state.Hysteresis, 0.60f, 0.97f, 0.94f, "F2");
                 changed |= DrawSlider(ru ? "Normal Bias" : "Normal Bias", ref _state.NormalBias, 0.05f, 0.60f, 0.25f, "F2");
                 changed |= DrawSlider(ru ? "View Bias" : "View Bias", ref _state.ViewBias, 0.0f, 0.40f, 0.12f, "F2");
 
@@ -262,7 +268,7 @@ namespace TSVoxelGIprototipe
                     changed = true;
                 }
                 GUILayout.Space(4f);
-                if (GUILayout.Button((ru ? "Альбедо G-Buf: " : "G-Buf Albedo: ") + (_state.GBufferAlbedoFeedback ? "ON" : "OFF"),
+                if (GUILayout.Button((ru ? "Кэш экрана: " : "Screen Cache: ") + (_state.GBufferAlbedoFeedback ? "ON" : "OFF"),
                     _state.GBufferAlbedoFeedback ? _btnAccentStyle : _btnStyle, GUILayout.Height(22f)))
                 {
                     _state.GBufferAlbedoFeedback = !_state.GBufferAlbedoFeedback;
@@ -277,8 +283,8 @@ namespace TSVoxelGIprototipe
             // Telemetry footer
             GUILayout.Space(5f);
             string stats = ru
-                ? $"Статус: {_state.StatusNote} | Зон: {_state.VoxelizedZoneCount} | Света: {_state.TotalActiveLights} (Нат:{_state.NativeLightCount} DL:{_state.DynamicLightCount})"
-                : $"Status: {_state.StatusNote} | Zones: {_state.VoxelizedZoneCount} | Lights: {_state.TotalActiveLights} (Nat:{_state.NativeLightCount} DL:{_state.DynamicLightCount})";
+                ? $"Статус: {_state.StatusNote} | Зон: {_state.VoxelizedZoneCount} | Свет: {_state.TotalActiveLights} (Нат:{_state.NativeLightCount} Сц:{_state.SceneLightCount} DL:{_state.DynamicLightCount})"
+                : $"Status: {_state.StatusNote} | Zones: {_state.VoxelizedZoneCount} | Lights: {_state.TotalActiveLights} (Nat:{_state.NativeLightCount} Scn:{_state.SceneLightCount} DL:{_state.DynamicLightCount})";
             GUILayout.Label(stats, _mutedStyle);
             GUILayout.Label(ru ? "ПКМ по ползунку — сброс | Esc — закрыть" : "RMB on slider = reset | Esc = close", _mutedStyle);
 
@@ -383,7 +389,9 @@ namespace TSVoxelGIprototipe
                 font = _font,
                 fontSize = 14,
                 fontStyle = FontStyle.Bold,
-                alignment = TextAnchor.MiddleLeft
+                alignment = TextAnchor.MiddleLeft,
+                clipping = TextClipping.Overflow,
+                padding = new RectOffset(0, 0, 0, 2)
             };
             _titleStyle.normal.textColor = new Color32(232, 240, 248, 255);
 

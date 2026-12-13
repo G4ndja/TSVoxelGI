@@ -4,7 +4,7 @@
     <LangVersion>9.0</LangVersion>
     <AssemblyName>TSVoxelGIprototipe</AssemblyName>
     <RootNamespace>TSVoxelGIprototipe</RootNamespace>
-    <Version>0.1.0</Version>
+    <Version>0.2.0</Version>
     <DebugType>portable</DebugType>
     <Optimize>true</Optimize>
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>

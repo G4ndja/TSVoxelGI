@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.2.0
+
+### English
+- Replaced the broken compute depth binding with a dedicated graphics Pass 4 (`GBUFFER_FEEDBACK`) surface cache: grass, hay, roofs, and snow now inject exact colors (true green grass bounce!), and pre-GI HDR direct/emissive radiance captures fake fireplace/torch flames and hearth glow.
+- Improved native TaleSpire light collection (`PlaceableLightManager` exact `ProcessedColorAndIntensity` + active scene `Light` components like `LightFlicker` fireplaces) and increased emitter shadow clearance so fireplaces and wall sconces never self-shadow inside their own voxels.
+- Eliminated probe shimmer at high frame rates and `768 probes/frame` via time-normalized hysteresis (`exp(-dt / tau)`), R3 low-discrepancy spherical rotations, RTXGI-style firefly damping, and settled probe relocation locking.
+- Changed default hotkey from `F6` (conflicts with TaleSpire Photo Mode) to `F8` (auto-migrated) and added a native right-side dock button matching `TSTerrainGenerator`.
+- Fixed an IMGUI `BeginHorizontal` stack imbalance when closing the window with `×` (which could break sibling IMGUI windows like `TSDynamicWeather`), fixed title descender clipping, and restored viewport state after voxelization.
+
+### Русский
+- Заменён сломанный compute-захват глубины на графический проход Pass 4 (`GBUFFER_FEEDBACK`): трава, сено, крыши и снег теперь передают точный цвет в воксели (появился честный зелёный отскок от травы!), а кэш прямого/эмиссивного света подхватывает даже фейковое пламя каминов и факелов.
+- Улучшен сбор встроенных источников света (`ProcessedColorAndIntensity` из `PlaceableLightManager` + активные `Light` на сцене вроде `LightFlicker` у каминов) и увеличен зазор теневых лучей у эмиттера, чтобы камины и настенные факелы не перекрывали сами себя вокселем.
+- Устранён шум/мерцание при высоком FPS и `768 проб/кадр`: добавлены нормализация гистерезиса по реальному времени (`exp(-dt / tau)`), квазислучайные вращения R3, подавление «светлячков» в стиле RTXGI и фиксация релокации после стабилизации пробы.
+- Хоткей по умолчанию перенесён с `F6` (конфликтовал с фоторежимом TaleSpire) на `F8` (с автомиграцией) и добавлена кнопка на правую панель TaleSpire в стиле `TSTerrainGenerator`.
+- Исправлен дисбаланс IMGUI-стека (`BeginHorizontal`) при закрытии окна кнопкой `×` (мог ломать интерфейс соседних модов вроде `TSDynamicWeather`), исправлена обрезка заголовка окна и добавлено восстановление viewport после вокселизации.
+
 ## v0.1.0
 
 ### English

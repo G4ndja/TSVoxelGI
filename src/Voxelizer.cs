@@ -12,9 +12,8 @@ namespace TSVoxelGIprototipe
 {
     /// <summary>
     /// GPU 3-axis indirect mesh voxelizer for TaleSpire boards (128x64x128 @ 0.5m = 64x32x64m).
-    /// Reuses TaleSpire's ZoneGpuState.Cull & PlaceableManager meshes, keeping cut roofs solid so
-    /// interiors retain physically accurate sky occlusion, and builds a 4x4x4 coarse grid for fast DDA.
-    /// Runs ONLY when the board changes, is edited (debounced), or the voxel volume recenters.
+    /// Maintains bitmask occupancy, 4x4x4 coarse empty-space grid, per-voxel Albedo, and live
+    /// pre-GI Direct/Emissive surface radiance cache populated via graphics Pass 4 (GBUFFER_FEEDBACK).
     /// </summary>
     internal sealed class Voxelizer : IDisposable
     {
@@ -33,6 +32,7 @@ namespace TSVoxelGIprototipe
         private const int PassVoxelXY = 0;
         private const int PassVoxelZY = 1;
         private const int PassVoxelXZ = 2;
+        private const int PassFeedback = 4;
 
         // 2x supersampled dummy render target eliminates thin-wall pinholes on DX11 without conservative rasterization
         private const int RasterW = VoxelX * 2;
@@ -46,6 +46,7 @@ namespace TSVoxelGIprototipe
         private static readonly int IdVoxelBitsRO = Shader.PropertyToID("_TSVGI_VoxelBitsRO");
         private static readonly int IdCoarseGridRW = Shader.PropertyToID("_TSVGI_CoarseGridRW");
         private static readonly int IdVoxelAlbedoRW = Shader.PropertyToID("_TSVGI_VoxelAlbedoRW");
+        private static readonly int IdVoxelDirectRadRW = Shader.PropertyToID("_TSVGI_VoxelDirectRadRW");
 
         private static readonly int IdMasterTransforms = Shader.PropertyToID("TS_Zone_MasterTransformBuffer");
         private static readonly int IdDrawArgs = Shader.PropertyToID("TS_Zone_Draw_IndirectArgsBuffer");
@@ -58,15 +59,12 @@ namespace TSVoxelGIprototipe
         private static readonly int IdGridOriginSize = Shader.PropertyToID("_TSVGI_GridOriginSize");
         private static readonly int IdMeshAlbedo = Shader.PropertyToID("_TSVGI_MeshAlbedo");
 
-        private static readonly int IdCameraDepthTex = Shader.PropertyToID("_TSVGI_CameraDepthTex");
-        private static readonly int IdGBuffer0Tex = Shader.PropertyToID("_TSVGI_GBuffer0Tex");
-        private static readonly int IdGBuffer2Tex = Shader.PropertyToID("_TSVGI_GBuffer2Tex");
-        private static readonly int IdFeedbackInvVP = Shader.PropertyToID("_TSVGI_FeedbackInvViewProj");
-        private static readonly int IdScreenParams = Shader.PropertyToID("_TSVGI_ScreenParams");
+        private static readonly int IdFeedbackDummy = Shader.PropertyToID("_TSVGI_FeedbackDummyRT");
+        private static readonly int IdFeedbackParams = Shader.PropertyToID("_TSVGI_FeedbackParams");
 
         private static readonly int IdColorProp = Shader.PropertyToID("_Color");
         private static readonly int IdBaseColorProp = Shader.PropertyToID("_BaseColor");
-        private static readonly Color FallbackStoneAlbedo = new Color(0.30f, 0.27f, 0.23f, 1f);
+        private static readonly Color FallbackStoneAlbedo = new Color(0.28f, 0.25f, 0.22f, 1f);
 
         private readonly ManualLogSource _log;
         private readonly ComputeShader _voxelCs;
@@ -74,7 +72,6 @@ namespace TSVoxelGIprototipe
         private readonly int _kClear;
         private readonly int _kCull;
         private readonly int _kCoarse;
-        private readonly int _kInjectAlbedo;
 
         private readonly List<ZoneGpuState> _visibleZones = new List<ZoneGpuState>(64);
         private readonly MaterialPropertyBlock _mpb = new MaterialPropertyBlock();
@@ -83,6 +80,7 @@ namespace TSVoxelGIprototipe
         private ComputeBuffer _voxelBits;
         private ComputeBuffer _coarseGrid;
         private ComputeBuffer _voxelAlbedo;
+        private ComputeBuffer _voxelDirectRad;
         private RenderTexture _dummyTarget;
 
         // Pooled indirect draw buffers
@@ -107,6 +105,7 @@ namespace TSVoxelGIprototipe
         public ComputeBuffer VoxelBits => _voxelBits;
         public ComputeBuffer CoarseGrid => _coarseGrid;
         public ComputeBuffer VoxelAlbedo => _voxelAlbedo;
+        public ComputeBuffer VoxelDirectRad => _voxelDirectRad;
         public Vector3 GridOrigin { get; private set; }
         public bool HasValidVoxels { get; private set; }
         public int LastZoneCount { get; private set; }
@@ -121,11 +120,11 @@ namespace TSVoxelGIprototipe
             _kClear = _voxelCs.FindKernel("CSClearVoxels");
             _kCull = _voxelCs.FindKernel("CSCullToVoxelVolume");
             _kCoarse = _voxelCs.FindKernel("CSBuildCoarseGrid");
-            _kInjectAlbedo = _voxelCs.FindKernel("CSInjectGBufferAlbedo");
 
             _voxelBits = new ComputeBuffer(VoxelCount / 32, sizeof(uint), ComputeBufferType.Structured);
             _coarseGrid = new ComputeBuffer(CoarseCount, sizeof(uint), ComputeBufferType.Structured);
             _voxelAlbedo = new ComputeBuffer(VoxelCount, sizeof(uint), ComputeBufferType.Structured);
+            _voxelDirectRad = new ComputeBuffer(VoxelCount, sizeof(uint), ComputeBufferType.Structured);
 
             _dummyTarget = new RenderTexture(RasterW, RasterH_Z, 0, RenderTextureFormat.R8, RenderTextureReadWrite.Linear)
             {
@@ -157,10 +156,6 @@ namespace TSVoxelGIprototipe
             ClearVoxelBuffers();
         }
 
-        /// <summary>
-        /// Checks whether voxelization is needed (board edit, zone stream, or volume origin shift)
-        /// and executes the 3-axis GPU voxelizer when required. Returns true if voxels were rebuilt.
-        /// </summary>
         public bool Update(BoardPresentation boardPresentation, Vector3 desiredGridOrigin, float unscaledTime)
         {
             if (boardPresentation == null)
@@ -185,7 +180,6 @@ namespace TSVoxelGIprototipe
 
             if (boardEdited || zonesChanged)
             {
-                // Debounce rapid edits (e.g. dragging tiles) by 0.25s so editing stays butter-smooth
                 if (_pendingRevoxAt < 0f)
                     _pendingRevoxAt = unscaledTime + 0.25f;
                 _lastZoneCount = curZoneCount;
@@ -223,7 +217,7 @@ namespace TSVoxelGIprototipe
             }
             catch
             {
-                // Board may be transitioning
+                // Board transitioning
             }
             return false;
         }
@@ -248,6 +242,7 @@ namespace TSVoxelGIprototipe
             _voxelCs.SetBuffer(_kClear, IdVoxelBitsRW, _voxelBits);
             _voxelCs.SetBuffer(_kClear, IdCoarseGridRW, _coarseGrid);
             _voxelCs.SetBuffer(_kClear, IdVoxelAlbedoRW, _voxelAlbedo);
+            _voxelCs.SetBuffer(_kClear, IdVoxelDirectRadRW, _voxelDirectRad);
             int groups = (VoxelCount + 255) / 256;
             _voxelCs.Dispatch(_kClear, groups, 1, 1);
         }
@@ -287,7 +282,7 @@ namespace TSVoxelGIprototipe
                     var batch = batches[b];
                     int idx = batch.MeshRendererIndex.AsInt;
                     if ((uint)idx >= (uint)meshCount)
-                        return false; // Catalog still loading; retry next frame
+                        return false;
                     _counts[idx] += batch.InstanceCount;
                     totalInstances += batch.InstanceCount;
                 }
@@ -307,7 +302,7 @@ namespace TSVoxelGIprototipe
             EnsureTransformCapacity(totalInstances);
             RecordIndirectCommands(meshCount);
 
-            // 1. Copy template indirect args and run GPU zone culling into single master transform list
+            // 1. Copy template indirect args and run GPU zone culling
             Graphics.CopyBuffer(_argsTemplate, _argsBuffer);
             board.ShaderStateManager.GetGpuStateInternals(out var shaderStateBuffer);
 
@@ -333,6 +328,7 @@ namespace TSVoxelGIprototipe
             {
                 Graphics.ClearRandomWriteTargets();
                 RenderTexture.active = prevActive;
+                GL.Viewport(new Rect(0f, 0f, Screen.width, Screen.height));
             }
 
             // 3. Build 4x4x4 coarse empty-space-skipping grid (32x16x32)
@@ -345,29 +341,37 @@ namespace TSVoxelGIprototipe
         }
 
         /// <summary>
-        /// Records a tiny quarter-res (4x4 strided) compute pass inside the camera's AfterFinalPass CommandBuffer
-        /// to paint real rendered G-Buffer Albedo directly into occupied voxels (~0.04 ms/frame).
+        /// Records quarter-res Graphics Pixel Shader Pass 4 (GBUFFER_FEEDBACK) inside the camera's
+        /// AfterFinalPass CommandBuffer. Reads guaranteed-bound _CameraDepthTexture, GBuffer0/2, and
+        /// pre-GI _TSVGI_SceneCopy to inject real surface Albedo (green grass!) & Direct/Emissive
+        /// radiance (fake fireplace flames & torch glow!) into the voxel grid with zero warnings.
         /// </summary>
-        public void RecordGBufferAlbedoFeedback(CommandBuffer cmd, int width, int height, Matrix4x4 invViewProj)
+        public void RecordGBufferFeedbackPass(CommandBuffer cmd, int screenW, int screenH, int currentTick)
         {
-            if (!HasValidVoxels || _voxelCs == null || _voxelBits == null || _voxelAlbedo == null)
+            if (!HasValidVoxels || _material == null || _voxelAlbedo == null || _voxelDirectRad == null)
                 return;
 
             const int stride = 4;
+            int fbW = Math.Max(1, (screenW + stride - 1) / stride);
+            int fbH = Math.Max(1, (screenH + stride - 1) / stride);
+
             _feedbackJitter = (_feedbackJitter + 1) & 15;
+            float jx = (_feedbackJitter & 3) - 1.5f;
+            float jy = ((_feedbackJitter >> 2) & 3) - 1.5f;
+            _material.SetVector(IdFeedbackParams, new Vector4(
+                jx / Math.Max(1, screenW),
+                jy / Math.Max(1, screenH),
+                currentTick,
+                0f));
 
-            cmd.SetComputeBufferParam(_voxelCs, _kInjectAlbedo, IdVoxelBitsRO, _voxelBits);
-            cmd.SetComputeBufferParam(_voxelCs, _kInjectAlbedo, IdVoxelAlbedoRW, _voxelAlbedo);
-            cmd.SetComputeTextureParam(_voxelCs, _kInjectAlbedo, IdCameraDepthTex, new RenderTargetIdentifier("_CameraDepthTexture"));
-            cmd.SetComputeTextureParam(_voxelCs, _kInjectAlbedo, IdGBuffer0Tex, BuiltinRenderTextureType.GBuffer0);
-            cmd.SetComputeTextureParam(_voxelCs, _kInjectAlbedo, IdGBuffer2Tex, BuiltinRenderTextureType.GBuffer2);
-            cmd.SetComputeMatrixParam(_voxelCs, IdFeedbackInvVP, invViewProj);
-            cmd.SetComputeVectorParam(_voxelCs, IdGridOriginSize, new Vector4(GridOrigin.x, GridOrigin.y, GridOrigin.z, VoxelSize));
-            cmd.SetComputeIntParams(_voxelCs, IdScreenParams, width, height, stride, _feedbackJitter);
-
-            int gx = ((width + stride - 1) / stride + 7) / 8;
-            int gy = ((height + stride - 1) / stride + 7) / 8;
-            cmd.DispatchCompute(_voxelCs, _kInjectAlbedo, Math.Max(1, gx), Math.Max(1, gy), 1);
+            cmd.GetTemporaryRT(IdFeedbackDummy, fbW, fbH, 0, FilterMode.Point, RenderTextureFormat.R8, RenderTextureReadWrite.Linear);
+            cmd.SetRenderTarget(IdFeedbackDummy);
+            cmd.ClearRandomWriteTargets();
+            cmd.SetRandomWriteTarget(1, _voxelAlbedo, false);
+            cmd.SetRandomWriteTarget(2, _voxelDirectRad, false);
+            cmd.DrawProcedural(Matrix4x4.identity, _material, PassFeedback, MeshTopology.Triangles, 6, 1);
+            cmd.ClearRandomWriteTargets();
+            cmd.ReleaseTemporaryRT(IdFeedbackDummy);
         }
 
         private void EnsureCatalogCapacity(int meshCount)
@@ -411,7 +415,6 @@ namespace TSVoxelGIprototipe
             int argStride = GraphicsBuffer.IndirectDrawIndexedArgs.size;
             bool isLinear = QualitySettings.activeColorSpace == ColorSpace.Linear;
 
-            // Collect valid drawable submeshes first so we record XY, ZY, XZ with minimal viewport switches
             for (int i = 0; i < meshCount; ++i)
             {
                 int start = offset;
@@ -456,12 +459,10 @@ namespace TSVoxelGIprototipe
             _argsTemplate.SetData(_initialArgs);
             _offsetBuffer.SetData(_offsets);
 
-            // Pass 0 (XY) & Pass 1 (ZY) at 256x128
             _cmdVoxelize.SetViewport(new Rect(0f, 0f, RasterW, RasterH_Y));
             RecordAxisPass(meshCount, PassVoxelXY, argStride, isLinear);
             RecordAxisPass(meshCount, PassVoxelZY, argStride, isLinear);
 
-            // Pass 2 (XZ) at 256x256
             _cmdVoxelize.SetViewport(new Rect(0f, 0f, RasterW, RasterH_Z));
             RecordAxisPass(meshCount, PassVoxelXZ, argStride, isLinear);
 
@@ -500,7 +501,6 @@ namespace TSVoxelGIprototipe
                 if (mat.HasProperty(IdBaseColorProp)) { c = mat.GetColor(IdBaseColorProp); hasColor = true; }
                 else if (mat.HasProperty(IdColorProp)) { c = mat.GetColor(IdColorProp); hasColor = true; }
 
-                // TaleSpire textured tile materials usually keep tint = pure white; use neutral warm stone until G-Buffer feedback paints exact texture color
                 if (hasColor && (c.r < 0.92f || c.g < 0.92f || c.b < 0.92f))
                 {
                     Color lin = isLinear ? c.linear : c;
@@ -517,6 +517,7 @@ namespace TSVoxelGIprototipe
             _voxelBits?.Release();
             _coarseGrid?.Release();
             _voxelAlbedo?.Release();
+            _voxelDirectRad?.Release();
             _offsetBuffer?.Release();
             _transforms?.Release();
             _argsTemplate?.Dispose();
@@ -525,6 +526,7 @@ namespace TSVoxelGIprototipe
             _voxelBits = null;
             _coarseGrid = null;
             _voxelAlbedo = null;
+            _voxelDirectRad = null;
             _offsetBuffer = null;
             _transforms = null;
             _argsTemplate = null;

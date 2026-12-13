@@ -83,6 +83,33 @@ float3 UnpackAlbedo(uint packed)
     return enc * enc;
 }
 
+// Pack linear HDR direct+emissive radiance [0..12] into R8G8B8 (sqrt-compressed) + A8 tick stamp (1..255; 0 = empty)
+uint PackDirectRadiance(float3 linearRad, uint tickStamp)
+{
+    float3 enc = sqrt(saturate(max(linearRad, 0.0) * (1.0 / 12.0)));
+    uint r = (uint)round(enc.r * 255.0);
+    uint g = (uint)round(enc.g * 255.0);
+    uint b = (uint)round(enc.b * 255.0);
+    uint a = clamp(tickStamp, 1u, 255u);
+    return (a << 24) | (b << 16) | (g << 8) | r;
+}
+
+bool UnpackDirectRadiance(uint packed, out float3 linearRad, out uint tickStamp)
+{
+    tickStamp = (packed >> 24) & 255u;
+    if (tickStamp == 0u)
+    {
+        linearRad = float3(0.0, 0.0, 0.0);
+        return false;
+    }
+    float3 enc = float3(
+        (float)(packed & 255u),
+        (float)((packed >> 8) & 255u),
+        (float)((packed >> 16) & 255u)) * (1.0 / 255.0);
+    linearRad = (enc * enc) * 12.0;
+    return true;
+}
+
 // -----------------------------------------------------------------------------
 // Octahedral mapping (Cigolle et al. 2014 / Majercik et al. 2019)
 // -----------------------------------------------------------------------------

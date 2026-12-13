@@ -19,8 +19,7 @@ public static class BuildVoxelGiShader
         if (voxelCompute == null ||
             !voxelCompute.HasKernel("CSClearVoxels") ||
             !voxelCompute.HasKernel("CSCullToVoxelVolume") ||
-            !voxelCompute.HasKernel("CSBuildCoarseGrid") ||
-            !voxelCompute.HasKernel("CSInjectGBufferAlbedo"))
+            !voxelCompute.HasKernel("CSBuildCoarseGrid"))
             throw new InvalidOperationException("TSVoxelGIVoxel.compute could not be compiled.");
 
         var ddgiCompute = AssetDatabase.LoadAssetAtPath<ComputeShader>(ddgiComputePath);

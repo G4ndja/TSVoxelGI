@@ -9,6 +9,7 @@ using Bounce.ManagedCollections;
 using Unity.Mathematics;
 using UnityEngine;
 using UnityEngine.Rendering;
+using Object = UnityEngine.Object;
 
 namespace TSVoxelGIprototipe
 {
@@ -23,13 +24,15 @@ namespace TSVoxelGIprototipe
     }
 
     /// <summary>
-    /// Collects Sun, live RenderSettings ambient, native TaleSpire PlaceableLightManager lights,
-    /// and (via optional soft reflection) TSDynamicLights custom point/spot lights with zero per-frame GC.
+    /// Collects Sun, live RenderSettings ambient, native TaleSpire PlaceableLightManager lights
+    /// (using TaleSpire's exact ProcessedColorAndIntensity), active Unity scene point/spot lights
+    /// (e.g. LightFlicker fireplaces/campfires/lanterns), and optional TSDynamicLights custom lights.
     /// </summary>
     internal sealed class SceneLightCollector : IDisposable
     {
         public const int MaxLights = 128;
         private const string DynamicLightsGuid = "com.akmen.talespire.dynamiclights";
+        private const float SceneLightRescanInterval = 0.5f;
 
         private static readonly FieldInfo ApplierField =
             typeof(AtmosphereManager).GetField("_applier", BindingFlags.Instance | BindingFlags.NonPublic);
@@ -43,7 +46,9 @@ namespace TSVoxelGIprototipe
         private readonly float[] _lightScores = new float[MaxLights];
         private readonly Vector3[] _shDirs = { Vector3.up, Vector3.right, Vector3.down };
         private readonly Color[] _shResults = new Color[3];
+        private readonly List<Light> _cachedSceneLights = new List<Light>(64);
         private ComputeBuffer _lightBuffer;
+        private float _nextSceneLightScan;
 
         // Cached optional soft-reflection bindings for TSDynamicLights
         private bool _dlProbed;
@@ -62,6 +67,7 @@ namespace TSVoxelGIprototipe
         public ComputeBuffer LightBuffer => _lightBuffer;
         public int ActiveLightCount { get; private set; }
         public int NativeLightCount { get; private set; }
+        public int SceneLightCount { get; private set; }
         public int DynamicLightCount { get; private set; }
 
         public Vector3 SunDirectionToSun { get; private set; } = Vector3.up;
@@ -79,10 +85,6 @@ namespace TSVoxelGIprototipe
             _lightBuffer.SetData(_lights);
         }
 
-        /// <summary>
-        /// Reads live RenderSettings ambient (must be called in OnPreRender after AtmosphereApplier,
-        /// TSDynamicWeather-Effects, and TSCustomLut have all finished LateUpdate).
-        /// </summary>
         public void CaptureLiveEnvironment()
         {
             bool isLinear = QualitySettings.activeColorSpace == ColorSpace.Linear;
@@ -103,7 +105,6 @@ namespace TSVoxelGIprototipe
             }
             else
             {
-                // Skybox mode: evaluate Unity's actual ambient SH probe and scale by ambientIntensity
                 float intensity = Mathf.Max(0f, RenderSettings.ambientIntensity);
                 RenderSettings.ambientProbe.Evaluate(_shDirs, _shResults);
                 AmbientSkyLinear = ClampNonNegative(_shResults[0] * intensity);
@@ -139,14 +140,11 @@ namespace TSVoxelGIprototipe
             }
         }
 
-        /// <summary>
-        /// Collects up to MaxLights active lights intersecting the expanded voxel volume
-        /// (both native TaleSpire PlaceableLightManager lights and TSDynamicLights custom lights).
-        /// </summary>
         public void CollectLocalLights(Vector3 volumeCenter, Vector3 volumeHalfExtents)
         {
             ActiveLightCount = 0;
             NativeLightCount = 0;
+            SceneLightCount = 0;
             DynamicLightCount = 0;
 
             bool isLinear = QualitySettings.activeColorSpace == ColorSpace.Linear;
@@ -154,14 +152,15 @@ namespace TSVoxelGIprototipe
             Vector3 minB = volumeCenter - volumeHalfExtents - new Vector3(margin, margin, margin);
             Vector3 maxB = volumeCenter + volumeHalfExtents + new Vector3(margin, margin, margin);
 
-            CollectNativePlaceableLights(volumeCenter, minB, maxB, isLinear);
+            CollectNativePlaceableLights(volumeCenter, minB, maxB);
+            CollectUnitySceneLights(volumeCenter, minB, maxB, isLinear);
             CollectTSDynamicLights(volumeCenter, minB, maxB, isLinear);
 
             if (ActiveLightCount > 0 && _lightBuffer != null)
                 _lightBuffer.SetData(_lights, 0, 0, ActiveLightCount);
         }
 
-        private void CollectNativePlaceableLights(Vector3 center, Vector3 minB, Vector3 maxB, bool isLinear)
+        private void CollectNativePlaceableLights(Vector3 center, Vector3 minB, Vector3 maxB)
         {
             if (!PlaceableLightManager.HasInstance || LightSetsField == null)
                 return;
@@ -176,39 +175,40 @@ namespace TSVoxelGIprototipe
                 var set = buf[s];
                 if (set == null) continue;
 
-                if (set.StaticLightGpuData.IsCreated && set.StaticLightGpuData.Length > 0)
+                if (set.StaticLightRenderData.IsCreated && set.StaticLightRenderData.Length > 0)
                 {
-                    bool hasRender = set.StaticLightRenderData.IsCreated &&
-                                     set.StaticLightRenderData.Length == set.StaticLightGpuData.Length;
-                    int count = set.StaticLightGpuData.Length;
+                    int count = set.StaticLightRenderData.Length;
                     for (int i = 0; i < count; ++i)
-                    {
-                        if (hasRender && set.StaticLightRenderData[i].IsHidden) continue;
-                        AddNativeGpuLight(set.StaticLightGpuData[i], center, minB, maxB, isLinear);
-                    }
+                        AddNativeRenderLight(set.StaticLightRenderData[i], center, minB, maxB);
                 }
 
-                if (set.DynamicLightGpuData.IsCreated && set.DynamicLightGpuData.Length > 0)
+                if (set.DynamicLightRenderData.IsCreated && set.DynamicLightRenderData.Length > 0)
                 {
-                    bool hasRender = set.DynamicLightRenderData.IsCreated &&
-                                     set.DynamicLightRenderData.Length == set.DynamicLightGpuData.Length;
-                    int count = set.DynamicLightGpuData.Length;
+                    int count = set.DynamicLightRenderData.Length;
                     for (int i = 0; i < count; ++i)
-                    {
-                        if (hasRender && set.DynamicLightRenderData[i].IsHidden) continue;
-                        AddNativeGpuLight(set.DynamicLightGpuData[i], center, minB, maxB, isLinear);
-                    }
+                        AddNativeRenderLight(set.DynamicLightRenderData[i], center, minB, maxB);
                 }
             }
         }
 
-        private void AddNativeGpuLight(in TsLight.GpuData gpu, Vector3 center, Vector3 minB, Vector3 maxB, bool isLinear)
+        private void AddNativeRenderLight(in PlaceableLightManager.TsLightRenderData rd, Vector3 center, Vector3 minB, Vector3 maxB)
         {
-            float4 pr = gpu.PositionAndRange;
-            float4 ci = gpu.ColorAndIntensity;
-            float range = pr.w;
-            float intensity = ci.w;
-            if (range <= 0.1f || intensity <= 0.01f)
+            if (rd.IsHidden)
+                return;
+
+            // ProcessedPosAndRange stores (worldPos.xyz, 1 / range^2)
+            float4 pr = rd.ProcessedPosAndRange;
+            if (pr.w <= 1e-6f)
+                return;
+
+            float range = 1f / Mathf.Sqrt(pr.w);
+            if (range <= 0.15f)
+                return;
+
+            // ProcessedColorAndIntensity stores rgb = pow(color * intensity, 2.2) already pre-scaled for GPU
+            float4 ci = rd.ProcessedColorAndIntensity;
+            float maxRgb = Mathf.Max(ci.x, Mathf.Max(ci.y, ci.z));
+            if (maxRgb <= 0.01f)
                 return;
 
             Vector3 pos = new Vector3(pr.x, pr.y, pr.z);
@@ -217,16 +217,66 @@ namespace TSVoxelGIprototipe
                 pos.z + range < minB.z || pos.z - range > maxB.z)
                 return;
 
-            Color col = ToLinear(new Color(ci.x, ci.y, ci.z, 1f), isLinear);
             var entry = new GiPointLightGpu
             {
                 PositionRange = new Vector4(pos.x, pos.y, pos.z, range),
-                ColorIntensity = new Vector4(col.r, col.g, col.b, intensity),
+                // Intensity is already baked into ci.xyz by TaleSpire's ProcessColorAndIntensity
+                ColorIntensity = new Vector4(Mathf.Max(0f, ci.x), Mathf.Max(0f, ci.y), Mathf.Max(0f, ci.z), 1f),
                 DirectionCone = new Vector4(0f, -1f, 0f, -2f)
             };
 
-            if (InsertLight(entry, pos, range, intensity, center))
+            if (InsertLight(entry, pos, range, maxRgb, center))
                 NativeLightCount++;
+        }
+
+        private void CollectUnitySceneLights(Vector3 center, Vector3 minB, Vector3 maxB, bool isLinear)
+        {
+            float now = Time.unscaledTime;
+            if (now >= _nextSceneLightScan)
+            {
+                _nextSceneLightScan = now + SceneLightRescanInterval;
+                _cachedSceneLights.Clear();
+                var all = Object.FindObjectsOfType<Light>();
+                for (int i = 0; i < all.Length; ++i)
+                {
+                    var lt = all[i];
+                    if (lt != null && (lt.type == LightType.Point || lt.type == LightType.Spot))
+                        _cachedSceneLights.Add(lt);
+                }
+            }
+
+            for (int i = 0; i < _cachedSceneLights.Count; ++i)
+            {
+                var lt = _cachedSceneLights[i];
+                if (lt == null || !lt.enabled || !lt.gameObject.activeInHierarchy)
+                    continue;
+                float range = lt.range;
+                float intensity = lt.intensity;
+                if (range <= 0.15f || intensity <= 0.01f)
+                    continue;
+
+                Vector3 pos = lt.transform.position;
+                if (pos.x + range < minB.x || pos.x - range > maxB.x ||
+                    pos.y + range < minB.y || pos.y - range > maxB.y ||
+                    pos.z + range < minB.z || pos.z - range > maxB.z)
+                    continue;
+
+                Color col = ToLinear(lt.color, isLinear);
+                Vector3 dir = lt.transform.forward;
+                float cosCone = lt.type == LightType.Spot
+                    ? Mathf.Cos(Mathf.Clamp(lt.spotAngle, 5f, 175f) * 0.5f * Mathf.Deg2Rad)
+                    : -2f;
+
+                var entry = new GiPointLightGpu
+                {
+                    PositionRange = new Vector4(pos.x, pos.y, pos.z, range),
+                    ColorIntensity = new Vector4(col.r, col.g, col.b, intensity),
+                    DirectionCone = new Vector4(dir.x, dir.y, dir.z, cosCone)
+                };
+
+                if (InsertLight(entry, pos, range, intensity, center))
+                    SceneLightCount++;
+            }
         }
 
         private void ProbeDynamicLightsPlugin()
@@ -327,13 +377,12 @@ namespace TSVoxelGIprototipe
             }
             catch
             {
-                // Keep prototype resilient if TSDynamicLights changes internals in future versions
+                // Keep prototype resilient
             }
         }
 
         private bool InsertLight(in GiPointLightGpu entry, Vector3 pos, float range, float intensity, Vector3 center)
         {
-            // Higher score = more visually important to the current probe volume
             float distSq = (pos - center).sqrMagnitude;
             float score = (intensity * range) / (4f + distSq);
 
@@ -345,7 +394,6 @@ namespace TSVoxelGIprototipe
                 return true;
             }
 
-            // Replace lowest-importance light if this one is stronger/closer
             int minIdx = 0;
             float minScore = _lightScores[0];
             for (int i = 1; i < MaxLights; ++i)
