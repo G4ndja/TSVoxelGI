@@ -24,15 +24,23 @@ namespace TSVoxelGIprototipe
     }
 
     /// <summary>
-    /// Collects Sun, live RenderSettings ambient, native TaleSpire PlaceableLightManager lights
-    /// (using TaleSpire's exact ProcessedColorAndIntensity), active Unity scene point/spot lights
-    /// (e.g. LightFlicker fireplaces/campfires/lanterns), and optional TSDynamicLights custom lights.
+    /// Collects Sun, live RenderSettings ambient, native TaleSpire PlaceableLightManager lights,
+    /// active scene Unity Light components (LightFlicker fireplaces/campfires), and optional TSDynamicLights.
+    /// Packs up to 512 lights into an 8x2x8 spatial cluster grid (32 lights/cluster) for fast GPU ray shading.
     /// </summary>
     internal sealed class SceneLightCollector : IDisposable
     {
-        public const int MaxLights = 128;
+        public const int MaxLights = 512;
+        public const int ClusterX = 8;
+        public const int ClusterY = 2;
+        public const int ClusterZ = 8;
+        public const int ClusterCount = ClusterX * ClusterY * ClusterZ;
+        public const int MaxLightsPerCluster = 32;
+
         private const string DynamicLightsGuid = "com.akmen.talespire.dynamiclights";
         private const float SceneLightRescanInterval = 0.5f;
+
+        private enum LightSourceKind : byte { Native = 0, Scene = 1, Dynamic = 2 }
 
         private static readonly FieldInfo ApplierField =
             typeof(AtmosphereManager).GetField("_applier", BindingFlags.Instance | BindingFlags.NonPublic);
@@ -44,13 +52,20 @@ namespace TSVoxelGIprototipe
         private readonly ManualLogSource _log;
         private readonly GiPointLightGpu[] _lights = new GiPointLightGpu[MaxLights];
         private readonly float[] _lightScores = new float[MaxLights];
+        private readonly LightSourceKind[] _lightKinds = new LightSourceKind[MaxLights];
+        private readonly uint[] _clusterCounts = new uint[ClusterCount];
+        private readonly uint[] _clusterIndices = new uint[ClusterCount * MaxLightsPerCluster];
+
         private readonly Vector3[] _shDirs = { Vector3.up, Vector3.right, Vector3.down };
         private readonly Color[] _shResults = new Color[3];
         private readonly List<Light> _cachedSceneLights = new List<Light>(64);
+
         private ComputeBuffer _lightBuffer;
+        private ComputeBuffer _clusterCountsBuffer;
+        private ComputeBuffer _clusterIndicesBuffer;
         private float _nextSceneLightScan;
 
-        // Cached optional soft-reflection bindings for TSDynamicLights
+        // Optional soft-reflection bindings for TSDynamicLights
         private bool _dlProbed;
         private object _dlPlugin;
         private FieldInfo _dlStoreField;
@@ -65,6 +80,9 @@ namespace TSVoxelGIprototipe
         private FieldInfo _dlEnabledField;
 
         public ComputeBuffer LightBuffer => _lightBuffer;
+        public ComputeBuffer ClusterCountsBuffer => _clusterCountsBuffer;
+        public ComputeBuffer ClusterIndicesBuffer => _clusterIndicesBuffer;
+
         public int ActiveLightCount { get; private set; }
         public int NativeLightCount { get; private set; }
         public int SceneLightCount { get; private set; }
@@ -82,7 +100,12 @@ namespace TSVoxelGIprototipe
         {
             _log = log;
             _lightBuffer = new ComputeBuffer(MaxLights, GiPointLightGpu.Stride, ComputeBufferType.Structured);
+            _clusterCountsBuffer = new ComputeBuffer(ClusterCount, sizeof(uint), ComputeBufferType.Structured);
+            _clusterIndicesBuffer = new ComputeBuffer(ClusterCount * MaxLightsPerCluster, sizeof(uint), ComputeBufferType.Structured);
+
             _lightBuffer.SetData(_lights);
+            _clusterCountsBuffer.SetData(_clusterCounts);
+            _clusterIndicesBuffer.SetData(_clusterIndices);
         }
 
         public void CaptureLiveEnvironment()
@@ -140,7 +163,7 @@ namespace TSVoxelGIprototipe
             }
         }
 
-        public void CollectLocalLights(Vector3 volumeCenter, Vector3 volumeHalfExtents)
+        public void CollectLocalLights(Vector3 voxelGridMin, Vector3 voxelGridSize, Vector3 focusCenter)
         {
             ActiveLightCount = 0;
             NativeLightCount = 0;
@@ -148,16 +171,74 @@ namespace TSVoxelGIprototipe
             DynamicLightCount = 0;
 
             bool isLinear = QualitySettings.activeColorSpace == ColorSpace.Linear;
-            float margin = 12f;
-            Vector3 minB = volumeCenter - volumeHalfExtents - new Vector3(margin, margin, margin);
-            Vector3 maxB = volumeCenter + volumeHalfExtents + new Vector3(margin, margin, margin);
+            Vector3 minB = voxelGridMin;
+            Vector3 maxB = voxelGridMin + voxelGridSize;
 
-            CollectNativePlaceableLights(volumeCenter, minB, maxB);
-            CollectUnitySceneLights(volumeCenter, minB, maxB, isLinear);
-            CollectTSDynamicLights(volumeCenter, minB, maxB, isLinear);
+            CollectNativePlaceableLights(focusCenter, minB, maxB);
+            CollectUnitySceneLights(focusCenter, minB, maxB, isLinear);
+            CollectTSDynamicLights(focusCenter, minB, maxB, isLinear);
 
-            if (ActiveLightCount > 0 && _lightBuffer != null)
-                _lightBuffer.SetData(_lights, 0, 0, ActiveLightCount);
+            // Tally exact stored light counts by source
+            for (int i = 0; i < ActiveLightCount; ++i)
+            {
+                switch (_lightKinds[i])
+                {
+                    case LightSourceKind.Native: NativeLightCount++; break;
+                    case LightSourceKind.Scene: SceneLightCount++; break;
+                    case LightSourceKind.Dynamic: DynamicLightCount++; break;
+                }
+            }
+
+            BuildAndUploadClusters(voxelGridMin, voxelGridSize);
+        }
+
+        private void BuildAndUploadClusters(Vector3 gridMin, Vector3 gridSize)
+        {
+            Array.Clear(_clusterCounts, 0, ClusterCount);
+
+            if (ActiveLightCount > 0)
+            {
+                float invCellX = ClusterX / Mathf.Max(gridSize.x, 1f);
+                float invCellY = ClusterY / Mathf.Max(gridSize.y, 1f);
+                float invCellZ = ClusterZ / Mathf.Max(gridSize.z, 1f);
+
+                for (int li = 0; li < ActiveLightCount; ++li)
+                {
+                    Vector4 pr = _lights[li].PositionRange;
+                    float r = pr.w;
+
+                    int x0 = Mathf.Clamp(Mathf.FloorToInt((pr.x - r - gridMin.x) * invCellX), 0, ClusterX - 1);
+                    int x1 = Mathf.Clamp(Mathf.FloorToInt((pr.x + r - gridMin.x) * invCellX), 0, ClusterX - 1);
+                    int y0 = Mathf.Clamp(Mathf.FloorToInt((pr.y - r - gridMin.y) * invCellY), 0, ClusterY - 1);
+                    int y1 = Mathf.Clamp(Mathf.FloorToInt((pr.y + r - gridMin.y) * invCellY), 0, ClusterY - 1);
+                    int z0 = Mathf.Clamp(Mathf.FloorToInt((pr.z - r - gridMin.z) * invCellZ), 0, ClusterZ - 1);
+                    int z1 = Mathf.Clamp(Mathf.FloorToInt((pr.z + r - gridMin.z) * invCellZ), 0, ClusterZ - 1);
+
+                    for (int y = y0; y <= y1; ++y)
+                    {
+                        int yOff = y * (ClusterX * ClusterZ);
+                        for (int z = z0; z <= z1; ++z)
+                        {
+                            int yzOff = yOff + z * ClusterX;
+                            for (int x = x0; x <= x1; ++x)
+                            {
+                                int clIdx = yzOff + x;
+                                uint cur = _clusterCounts[clIdx];
+                                if (cur < MaxLightsPerCluster)
+                                {
+                                    _clusterIndices[clIdx * MaxLightsPerCluster + (int)cur] = (uint)li;
+                                    _clusterCounts[clIdx] = cur + 1u;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                _lightBuffer?.SetData(_lights, 0, 0, ActiveLightCount);
+            }
+
+            _clusterCountsBuffer?.SetData(_clusterCounts);
+            _clusterIndicesBuffer?.SetData(_clusterIndices);
         }
 
         private void CollectNativePlaceableLights(Vector3 center, Vector3 minB, Vector3 maxB)
@@ -196,7 +277,6 @@ namespace TSVoxelGIprototipe
             if (rd.IsHidden)
                 return;
 
-            // ProcessedPosAndRange stores (worldPos.xyz, 1 / range^2)
             float4 pr = rd.ProcessedPosAndRange;
             if (pr.w <= 1e-6f)
                 return;
@@ -205,7 +285,6 @@ namespace TSVoxelGIprototipe
             if (range <= 0.15f)
                 return;
 
-            // ProcessedColorAndIntensity stores rgb = pow(color * intensity, 2.2) already pre-scaled for GPU
             float4 ci = rd.ProcessedColorAndIntensity;
             float maxRgb = Mathf.Max(ci.x, Mathf.Max(ci.y, ci.z));
             if (maxRgb <= 0.01f)
@@ -220,13 +299,11 @@ namespace TSVoxelGIprototipe
             var entry = new GiPointLightGpu
             {
                 PositionRange = new Vector4(pos.x, pos.y, pos.z, range),
-                // Intensity is already baked into ci.xyz by TaleSpire's ProcessColorAndIntensity
                 ColorIntensity = new Vector4(Mathf.Max(0f, ci.x), Mathf.Max(0f, ci.y), Mathf.Max(0f, ci.z), 1f),
                 DirectionCone = new Vector4(0f, -1f, 0f, -2f)
             };
 
-            if (InsertLight(entry, pos, range, maxRgb, center))
-                NativeLightCount++;
+            InsertLight(entry, pos, range, maxRgb, center, LightSourceKind.Native);
         }
 
         private void CollectUnitySceneLights(Vector3 center, Vector3 minB, Vector3 maxB, bool isLinear)
@@ -274,8 +351,7 @@ namespace TSVoxelGIprototipe
                     DirectionCone = new Vector4(dir.x, dir.y, dir.z, cosCone)
                 };
 
-                if (InsertLight(entry, pos, range, intensity, center))
-                    SceneLightCount++;
+                InsertLight(entry, pos, range, intensity, center, LightSourceKind.Scene);
             }
         }
 
@@ -371,17 +447,16 @@ namespace TSVoxelGIprototipe
                         DirectionCone = new Vector4(dir.x, dir.y, dir.z, cosCone)
                     };
 
-                    if (InsertLight(entry, pos, range, intensity, center))
-                        DynamicLightCount++;
+                    InsertLight(entry, pos, range, intensity, center, LightSourceKind.Dynamic);
                 }
             }
             catch
             {
-                // Keep prototype resilient
+                // Keep resilient
             }
         }
 
-        private bool InsertLight(in GiPointLightGpu entry, Vector3 pos, float range, float intensity, Vector3 center)
+        private void InsertLight(in GiPointLightGpu entry, Vector3 pos, float range, float intensity, Vector3 center, LightSourceKind kind)
         {
             float distSq = (pos - center).sqrMagnitude;
             float score = (intensity * range) / (4f + distSq);
@@ -391,7 +466,8 @@ namespace TSVoxelGIprototipe
                 int idx = ActiveLightCount++;
                 _lights[idx] = entry;
                 _lightScores[idx] = score;
-                return true;
+                _lightKinds[idx] = kind;
+                return;
             }
 
             int minIdx = 0;
@@ -409,9 +485,8 @@ namespace TSVoxelGIprototipe
             {
                 _lights[minIdx] = entry;
                 _lightScores[minIdx] = score;
-                return true;
+                _lightKinds[minIdx] = kind;
             }
-            return false;
         }
 
         private static Color ToLinear(Color c, bool isLinear)
@@ -426,7 +501,11 @@ namespace TSVoxelGIprototipe
         public void Dispose()
         {
             _lightBuffer?.Release();
+            _clusterCountsBuffer?.Release();
+            _clusterIndicesBuffer?.Release();
             _lightBuffer = null;
+            _clusterCountsBuffer = null;
+            _clusterIndicesBuffer = null;
         }
     }
 }

@@ -18,7 +18,7 @@ namespace TSVoxelGIprototipe
     {
         public const string PluginGuid = "com.g4ndja.tsvoxelgiprototipe";
         public const string PluginName = "TSVoxelGIprototipe";
-        public const string PluginVersion = "0.2.0";
+        public const string PluginVersion = "0.3.0";
 
         private const float ConfigSaveDebounceSeconds = 0.4f;
 
@@ -102,7 +102,7 @@ namespace TSVoxelGIprototipe
             _cfgHysteresis = Config.Bind("DDGI", "Hysteresis", 0.94f, new ConfigDescription("Time-normalized temporal stability factor for probes.", new AcceptableValueRange<float>(0.60f, 0.97f)));
             _cfgNormalBias = Config.Bind("DDGI", "NormalBias", 0.25f, new ConfigDescription("Surface normal bias to prevent self-shadowing leaks.", new AcceptableValueRange<float>(0.05f, 0.60f)));
             _cfgViewBias = Config.Bind("DDGI", "ViewBias", 0.12f, new ConfigDescription("Camera view bias for grazing surfaces.", new AcceptableValueRange<float>(0f, 0.40f)));
-            _cfgProbeSpacing = Config.Bind("DDGI", "ProbeSpacing", 2.0f, new ConfigDescription("Distance between adjacent probes in meters.", new AcceptableValueList<float>(1.5f, 2.0f, 2.5f)));
+            _cfgProbeSpacing = Config.Bind("DDGI", "ProbeSpacing", 2.5f, new ConfigDescription("Distance between adjacent probes in meters (2.5m covers 77.5x22.5x77.5m).", new AcceptableValueList<float>(2.0f, 2.5f, 3.0f)));
             _cfgProbesPerFrame = Config.Bind("DDGI", "ProbesPerFrame", 384, new ConfigDescription("Round-robin probe updates per frame.", new AcceptableValueList<int>(192, 384, 768)));
             _cfgRaysPerProbe = Config.Bind("DDGI", "RaysPerProbe", 48, new ConfigDescription("Spherical Fibonacci rays traced per updated probe.", new AcceptableValueList<int>(32, 48, 64)));
             _cfgProbeRelocation = Config.Bind("DDGI", "ProbeRelocation", true, "Nudge probes trapped inside solid geometry into open air.");
@@ -126,7 +126,7 @@ namespace TSVoxelGIprototipe
             _state.Hysteresis = Mathf.Clamp(_cfgHysteresis.Value, 0.60f, 0.97f);
             _state.NormalBias = Mathf.Clamp(_cfgNormalBias.Value, 0.05f, 0.60f);
             _state.ViewBias = Mathf.Clamp(_cfgViewBias.Value, 0f, 0.40f);
-            _state.ProbeSpacing = Mathf.Clamp(_cfgProbeSpacing.Value, 1.5f, 2.5f);
+            _state.ProbeSpacing = Mathf.Clamp(_cfgProbeSpacing.Value, 2.0f, 3.0f);
             _state.ProbesPerFrame = Mathf.Clamp(_cfgProbesPerFrame.Value, 64, 768);
             _state.RaysPerProbe = Mathf.Clamp(_cfgRaysPerProbe.Value, 16, 64);
             _state.ProbeRelocation = _cfgProbeRelocation.Value;

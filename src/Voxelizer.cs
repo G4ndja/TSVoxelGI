@@ -17,13 +17,13 @@ namespace TSVoxelGIprototipe
     /// </summary>
     internal sealed class Voxelizer : IDisposable
     {
-        public const int VoxelX = 128;
+        public const int VoxelX = 192;
         public const int VoxelY = 64;
-        public const int VoxelZ = 128;
+        public const int VoxelZ = 192;
         public const int VoxelCount = VoxelX * VoxelY * VoxelZ;
-        public const int CoarseX = 32;
+        public const int CoarseX = 48;
         public const int CoarseY = 16;
-        public const int CoarseZ = 32;
+        public const int CoarseZ = 48;
         public const int CoarseCount = CoarseX * CoarseY * CoarseZ;
         public const float VoxelSize = 0.5f;
 

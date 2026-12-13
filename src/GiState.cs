@@ -23,7 +23,7 @@ namespace TSVoxelGIprototipe
         public float Hysteresis = 0.94f;
         public float NormalBias = 0.25f;
         public float ViewBias = 0.12f;
-        public float ProbeSpacing = 2.0f;
+        public float ProbeSpacing = 2.5f;
         public int ProbesPerFrame = 384;
         public int RaysPerProbe = 48;
         public bool ProbeRelocation = true;
@@ -56,7 +56,7 @@ namespace TSVoxelGIprototipe
             Hysteresis = 0.94f;
             NormalBias = 0.25f;
             ViewBias = 0.12f;
-            ProbeSpacing = 2.0f;
+            ProbeSpacing = 2.5f;
             ProbesPerFrame = 384;
             RaysPerProbe = 48;
             ProbeRelocation = true;

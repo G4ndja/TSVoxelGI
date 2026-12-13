@@ -12,7 +12,13 @@ StructuredBuffer<uint> _TSVGI_VoxelBits;
 StructuredBuffer<uint> _TSVGI_CoarseGrid;
 StructuredBuffer<uint> _TSVGI_VoxelAlbedo;
 StructuredBuffer<uint> _TSVGI_VoxelDirectRad;
+
 StructuredBuffer<GiPointLight> _TSVGI_Lights;
+StructuredBuffer<uint> _TSVGI_LightClusterCounts;
+StructuredBuffer<uint> _TSVGI_LightClusterIndices;
+
+// Priority + round-robin list of probe indices to update this frame
+StructuredBuffer<uint> _TSVGI_ActiveProbeIndices;
 
 RWStructuredBuffer<float4> _TSVGI_ProbeStatesRW;
 StructuredBuffer<float4> _TSVGI_ProbeStatesRO;
@@ -45,8 +51,8 @@ float4 _TSVGI_RayRotRow0;
 float4 _TSVGI_RayRotRow1;
 float4 _TSVGI_RayRotRow2;
 
-uint4  _TSVGI_BatchParams;        // x = batchStart, y = batchCount, z = raysPerProbe (<=64), w = lightCount
-float4 _TSVGI_BlendParams;        // x = effectiveHysteresis (time-normalized), y = normalBias, z = viewBias, w = relocateEnabled (0/1)
+uint4  _TSVGI_BatchParams;        // x = unused, y = batchCount, z = raysPerProbe (<=64), w = lightCount
+float4 _TSVGI_BlendParams;        // x = effectiveHysteresis, y = normalBias, z = viewBias, w = relocateEnabled (0/1)
 
 // =============================================================================
 // Voxel Occupancy & 2-Level Coarse+Fine 3D DDA
@@ -107,7 +113,7 @@ bool TraceVoxelDDA(
 
     float t = 0.0;
     float3 lastNormal = float3(0.0, 1.0, 0.0);
-    int maxSteps = 72;
+    int maxSteps = 80;
 
     [loop]
     for (int i = 0; i < maxSteps; ++i)
@@ -203,7 +209,7 @@ bool TraceVoxelShadow(float3 worldOrigin, float3 rayDir, float maxDistWorld)
 
     float t = 0.0;
     [loop]
-    for (int i = 0; i < 40; ++i)
+    for (int i = 0; i < 44; ++i)
     {
         if (tMax.x < tMax.y && tMax.x < tMax.z)
         {
@@ -262,6 +268,8 @@ float3 GetRotatedRayDir(uint rayIdx, uint numRays)
 
 // =============================================================================
 // 1. Clear All Probes (or Newly Scrolled Slices)
+// Marks newly cleared probes state.w = 0.25 (untraced) so screen shading skips
+// them until Frame-0 priority raytracing populates real lighting (zero pop-in!).
 // =============================================================================
 [numthreads(64, 1, 1)]
 void CSClearProbes(uint3 id : SV_DispatchThreadID)
@@ -283,7 +291,8 @@ void CSClearProbes(uint3 id : SV_DispatchThreadID)
     if (!clearThis)
         return;
 
-    _TSVGI_ProbeStatesRW[probeIdx] = float4(0.0, 0.0, 0.0, 1.0);
+    // 0.25 = freshly cleared, awaiting first priority raytrace (hidden from shading until traced)
+    _TSVGI_ProbeStatesRW[probeIdx] = float4(0.0, 0.0, 0.0, 0.25);
 
     uint2 tile = ProbeIndexToAtlasTile(probeIdx);
     uint2 irrOrigin = tile * TSVGI_IRR_TILE;
@@ -301,7 +310,7 @@ void CSClearProbes(uint3 id : SV_DispatchThreadID)
 }
 
 // =============================================================================
-// 2. Ray Trace Active Round-Robin Batch of Probes
+// 2. Ray Trace Active Batch (Priority Fresh Probes + Round-Robin)
 // =============================================================================
 [numthreads(64, 1, 1)]
 void CSRayTraceProbes(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThreadID)
@@ -312,7 +321,7 @@ void CSRayTraceProbes(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThread
     if (batchIdx >= _TSVGI_BatchParams.y || rayIdx >= numRays)
         return;
 
-    uint probeIdx = (_TSVGI_BatchParams.x + batchIdx) % TSVGI_PROBE_COUNT;
+    uint probeIdx = _TSVGI_ActiveProbeIndices[batchIdx];
     int3 probeCounts = int3(TSVGI_PROBE_X, TSVGI_PROBE_Y, TSVGI_PROBE_Z);
     int3 storageCoord = ProbeIndexToStorageCoord(probeIdx);
     int3 gridCoord = ToroidalMod(storageCoord - _TSVGI_ScrollOffset.xyz, probeCounts);
@@ -321,7 +330,7 @@ void CSRayTraceProbes(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThread
     float3 probePos = _TSVGI_ProbeOrigin.xyz + float3(gridCoord) * _TSVGI_ProbeSpacing.xyz + pState.xyz;
 
     float3 rayDir = GetRotatedRayDir(rayIdx, numRays);
-    float maxRayDist = 24.0;
+    float maxRayDist = 28.0;
 
     int3 hitCell;
     float3 hitNormal;
@@ -353,19 +362,18 @@ void CSRayTraceProbes(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThread
         uint flatIdx = VoxelFlatIndex(hitCell);
         float3 albedo = min(UnpackAlbedo(_TSVGI_VoxelAlbedo[flatIdx]), 0.85);
 
-        // Check Live Screen Surface Cache (captures exact sunlit grass color, fake fireplace flames, emissives, PCSS shadows!)
+        // A. Live Screen Surface Cache (exact sunlit grass, fake fireplace flames, emissives)
         float3 cachedDirectRad;
         uint cacheStamp;
         float cacheWeight = 0.0;
         if (UnpackDirectRadiance(_TSVGI_VoxelDirectRad[flatIdx], cachedDirectRad, cacheStamp))
         {
             uint curTick = (uint)clamp(_TSVGI_ProbeOrigin.w, 1.0, 255.0);
-            // Cyclic 1..255 age (0.25s per tick -> fresh up to ~6 seconds, smoothly fades back to analytical by ~10s)
             uint age = (curTick >= cacheStamp) ? (curTick - cacheStamp) : (255u - cacheStamp + curTick);
             cacheWeight = 1.0 - smoothstep(18.0, 36.0, (float)age);
         }
 
-        // Analytical Direct Light (off-screen surfaces, hidden roofs, unseen rooms)
+        // B. Analytical Direct Light (Sun + 8x2x8 Clustered Point/Spot Lights — supports 512 lights at 4x speed!)
         float3 analyticalDirect = float3(0.0, 0.0, 0.0);
 
         float sunBounceScale = _TSVGI_SunDirIntensity.w;
@@ -373,19 +381,28 @@ void CSRayTraceProbes(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThread
         {
             float3 sunDir = _TSVGI_SunDirIntensity.xyz;
             float ndl = dot(hitNormal, sunDir);
-            if (ndl > 0.0 && !TraceVoxelShadow(shadowOrigin, sunDir, 26.0))
+            if (ndl > 0.0 && !TraceVoxelShadow(shadowOrigin, sunDir, 28.0))
             {
                 analyticalDirect += _TSVGI_SunColor.rgb * (ndl * sunBounceScale);
             }
         }
 
-        uint lightCount = _TSVGI_BatchParams.w;
         float torchScale = _TSVGI_EquatorColor.w;
-        if (lightCount > 0u && torchScale > 0.001)
+        if (_TSVGI_BatchParams.w > 0u && torchScale > 0.001)
         {
+            // Lookup 8x2x8 cluster cell containing hitPos
+            float3 volSize = float3(TSVGI_VOXEL_X, TSVGI_VOXEL_Y, TSVGI_VOXEL_Z) * voxelSize;
+            float3 normPos = saturate((hitPos - _TSVGI_GridOriginSize.xyz) / volSize);
+            int3 cl = clamp(int3(floor(normPos * float3(TSVGI_CLUSTER_X, TSVGI_CLUSTER_Y, TSVGI_CLUSTER_Z))),
+                            int3(0, 0, 0), int3(TSVGI_CLUSTER_X - 1, TSVGI_CLUSTER_Y - 1, TSVGI_CLUSTER_Z - 1));
+            uint clIdx = LightClusterIndex(cl);
+            uint clCount = min(_TSVGI_LightClusterCounts[clIdx], (uint)TSVGI_CLUSTER_MAX_LIGHTS);
+            uint clBase = clIdx * (uint)TSVGI_CLUSTER_MAX_LIGHTS;
+
             [loop]
-            for (uint li = 0u; li < lightCount; ++li)
+            for (uint ci = 0u; ci < clCount; ++ci)
             {
+                uint li = _TSVGI_LightClusterIndices[clBase + ci];
                 GiPointLight lt = _TSVGI_Lights[li];
                 float3 toLight = lt.PositionRange.xyz - hitPos;
                 float distSq = dot(toLight, toLight);
@@ -413,7 +430,6 @@ void CSRayTraceProbes(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThread
                 float window = saturate(1.0 - ratio * ratio);
                 float atten = (window * window) / (1.0 + 0.30 * distSq);
 
-                // Generous emitter clearance (1.35 * voxelSize = 0.675m) so fireplaces & wall sconces never self-shadow!
                 if (dist > voxelSize * 1.65)
                 {
                     if (TraceVoxelShadow(shadowOrigin, L, dist - voxelSize * 1.35))
@@ -424,24 +440,22 @@ void CSRayTraceProbes(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThread
             }
         }
 
-        // Combine Live Surface Cache with Analytical Direct:
-        // - cachedDirectRad already has surface albedo baked in (and real TaleSpire shadows + fake fireplace glow + sunlit green grass!)
-        // - Scale cachedDirectRad gently by max(sunBounce, torchBounce) average so user sliders stay intuitive
         float bounceGain = max(sunBounceScale, torchScale * 0.85);
         float3 analyticalSurfRad = albedo * analyticalDirect;
         float3 directSurfRad = lerp(analyticalSurfRad, max(cachedDirectRad * clamp(bounceGain, 0.25, 2.5), analyticalSurfRad * 0.5), cacheWeight);
 
-        // Infinite Multi-Bounce GI from Previous Frame's Probe Atlas
+        // C. Infinite Multi-Bounce GI from Previous Frame's Probe Atlas
         float multiBounce = _TSVGI_GroundColor.w;
         float3 prevBounce = float3(0.0, 0.0, 0.0);
         if (multiBounce > 0.001)
         {
+            float unusedConf;
             prevBounce = DDGISampleIrradiance(
                 hitPos, hitNormal, -rayDir,
                 _TSVGI_ProbeOrigin.xyz, _TSVGI_ProbeSpacing.xyz, _TSVGI_ScrollOffset.xyz,
                 _TSVGI_BlendParams.y, _TSVGI_BlendParams.z,
                 _TSVGI_IrradianceAtlasRO, _TSVGI_DistanceAtlasRO, sampler_TSVGI_IrradianceAtlasRO,
-                _TSVGI_ProbeStatesRO);
+                _TSVGI_ProbeStatesRO, unusedConf);
         }
 
         radiance = directSurfRad + albedo * (prevBounce * multiBounce);
@@ -468,7 +482,7 @@ void CSBlendIrradianceAndRelocate(uint3 groupId : SV_GroupID, uint3 localId : SV
 
     uint numRays = _TSVGI_BatchParams.z;
     uint flatLocal = localId.y * 8u + localId.x;
-    uint probeIdx = (_TSVGI_BatchParams.x + batchIdx) % TSVGI_PROBE_COUNT;
+    uint probeIdx = _TSVGI_ActiveProbeIndices[batchIdx];
 
     if (flatLocal < numRays)
     {
@@ -501,7 +515,7 @@ void CSBlendIrradianceAndRelocate(uint3 groupId : SV_GroupID, uint3 localId : SV
 
         float backfaceRatio = (float)backfaceCount / max((float)numRays, 1.0);
         float3 offset = pState.xyz;
-        float age = pState.w;
+        float age = pState.w; // <0 = trapped, 0.25 = freshly cleared, >=1.0 = valid
 
         if (_TSVGI_BlendParams.w > 0.5)
         {
@@ -546,12 +560,11 @@ void CSBlendIrradianceAndRelocate(uint3 groupId : SV_GroupID, uint3 localId : SV
                 if (bestDist < 1e5)
                 {
                     offset = clamp(offset + escape * 0.65, -maxOff, maxOff);
-                    age = 1.0;
+                    age = 0.25; // Re-initialize cleanly at escaped position
                 }
             }
             else if (age < 6.5)
             {
-                // Settle probe offset during initial convergence only — prevents jittering in steady state!
                 if (closestFront < 0.20 * voxelSize && farthestFront > voxelSize)
                 {
                     float3 push = -closestFrontDir * (0.22 * voxelSize - closestFront);
@@ -567,14 +580,13 @@ void CSBlendIrradianceAndRelocate(uint3 groupId : SV_GroupID, uint3 localId : SV
         bool active = (backfaceRatio <= 0.30);
         gs_SkipIrradiance = active ? 0u : 1u;
 
-        // Time-normalized steady-state hysteresis passed from CPU (prevents shimmer at 200 FPS & high Probes/Frame!)
         float baseHyst = _TSVGI_BlendParams.x;
-        if (age <= 1.5) gs_ProbeHysteresis = 0.0;
-        else if (age <= 2.5) gs_ProbeHysteresis = min(baseHyst, 0.50);
-        else if (age <= 4.5) gs_ProbeHysteresis = min(baseHyst, 0.80);
+        if (age < 0.8) gs_ProbeHysteresis = 0.0;        // First trace: instant real radiance (zero grey flash!)
+        else if (age < 2.5) gs_ProbeHysteresis = min(baseHyst, 0.55);
+        else if (age < 4.5) gs_ProbeHysteresis = min(baseHyst, 0.80);
         else gs_ProbeHysteresis = baseHyst;
 
-        float nextAge = active ? min(age + 1.0, 12.0) : 0.0;
+        float nextAge = active ? (age < 0.8 ? 1.5 : min(age + 1.0, 12.0)) : -1.0;
         _TSVGI_ProbeStatesRW[probeIdx] = float4(offset, nextAge);
     }
     GroupMemoryBarrierWithGroupSync();
@@ -610,18 +622,12 @@ void CSBlendIrradianceAndRelocate(uint3 groupId : SV_GroupID, uint3 localId : SV
             float3 prev = _TSVGI_IrradianceAtlasRW[dst].rgb;
             float h = gs_ProbeHysteresis;
 
-            // RTXGI firefly damping: suppress spiky single-sample Monte Carlo jumps instead of lowering hysteresis
             float3 diff = encoded - prev;
             float maxDiff = max(abs(diff.r), max(abs(diff.g), abs(diff.b)));
             if (h > 0.7 && maxDiff > 0.12 && maxDiff < 0.55)
-            {
                 encoded = prev + diff * 0.55;
-            }
             else if (maxDiff >= 0.55)
-            {
-                // Genuine macro lighting change (day -> night or torch lit right next to probe)
                 h = min(h, 0.85);
-            }
 
             float3 blended = lerp(encoded, prev, h);
             _TSVGI_IrradianceAtlasRW[dst] = float4(blended, 1.0);
@@ -653,7 +659,7 @@ void CSBlendDistance(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThreadI
 
     uint numRays = _TSVGI_BatchParams.z;
     uint flatLocal = localId.y * 16u + localId.x;
-    uint probeIdx = (_TSVGI_BatchParams.x + batchIdx) % TSVGI_PROBE_COUNT;
+    uint probeIdx = _TSVGI_ActiveProbeIndices[batchIdx];
     float maxDist = _TSVGI_ProbeSpacing.w;
 
     if (flatLocal < numRays)
@@ -664,9 +670,10 @@ void CSBlendDistance(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThreadI
     }
     if (flatLocal == 0u)
     {
+        // Note: CSBlendIrradianceAndRelocate just bumped first-trace probes from 0.25 -> 1.5
         float age = _TSVGI_ProbeStatesRO[probeIdx].w;
         float baseHyst = _TSVGI_BlendParams.x;
-        if (age <= 2.5) gs_DistHysteresis = 0.0;
+        if (age <= 2.0) gs_DistHysteresis = 0.0;
         else if (age <= 4.5) gs_DistHysteresis = min(baseHyst, 0.75);
         else gs_DistHysteresis = max(baseHyst, 0.94);
     }

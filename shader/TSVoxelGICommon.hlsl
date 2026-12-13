@@ -1,24 +1,25 @@
 #ifndef TSVOXELGI_COMMON_HLSL
 #define TSVOXELGI_COMMON_HLSL
 
-// Fixed prototype grid dimensions (aligned with TaleSpire 1m tile grid: 0.5m voxels, 2.0m probes)
-#define TSVGI_VOXEL_X 128
+// Enlarged v0.3.0 volume: 192x64x192 @ 0.5m = 96m x 32m x 96m voxels
+#define TSVGI_VOXEL_X 192
 #define TSVGI_VOXEL_Y 64
-#define TSVGI_VOXEL_Z 128
+#define TSVGI_VOXEL_Z 192
 #define TSVGI_VOXEL_COUNT (TSVGI_VOXEL_X * TSVGI_VOXEL_Y * TSVGI_VOXEL_Z)
 
-#define TSVGI_COARSE_X 32
+#define TSVGI_COARSE_X 48
 #define TSVGI_COARSE_Y 16
-#define TSVGI_COARSE_Z 32
+#define TSVGI_COARSE_Z 48
 
-#define TSVGI_PROBE_X 24
+// 32x10x32 = 10,240 probes (at 2.5m default spacing = 77.5m x 22.5m x 77.5m)
+#define TSVGI_PROBE_X 32
 #define TSVGI_PROBE_Y 10
-#define TSVGI_PROBE_Z 24
+#define TSVGI_PROBE_Z 32
 #define TSVGI_PROBE_COUNT (TSVGI_PROBE_X * TSVGI_PROBE_Y * TSVGI_PROBE_Z)
 
-// 96 probes per row x 60 rows = 5760 probes
-#define TSVGI_PROBES_PER_ROW 96
-#define TSVGI_PROBE_ROWS 60
+// 128 probes per row x 80 rows = 10,240 probes
+#define TSVGI_PROBES_PER_ROW 128
+#define TSVGI_PROBE_ROWS 80
 
 #define TSVGI_IRR_INNER 6
 #define TSVGI_IRR_TILE 8
@@ -29,6 +30,12 @@
 #define TSVGI_IRR_ATLAS_H (TSVGI_PROBE_ROWS * TSVGI_IRR_TILE)
 #define TSVGI_DIST_ATLAS_W (TSVGI_PROBES_PER_ROW * TSVGI_DIST_TILE)
 #define TSVGI_DIST_ATLAS_H (TSVGI_PROBE_ROWS * TSVGI_DIST_TILE)
+
+// 8x2x8 spatial light cluster grid (up to 512 scene lights, 32 per 12x16x12m cell)
+#define TSVGI_CLUSTER_X 8
+#define TSVGI_CLUSTER_Y 2
+#define TSVGI_CLUSTER_Z 8
+#define TSVGI_CLUSTER_MAX_LIGHTS 32
 
 #define TSVGI_IRR_GAMMA 5.0
 #define TSVGI_PI 3.14159265359
@@ -42,7 +49,7 @@ struct GiPointLight
 };
 
 // -----------------------------------------------------------------------------
-// Voxel addressing & packing
+// Voxel & cluster addressing
 // -----------------------------------------------------------------------------
 uint VoxelFlatIndex(int3 cell)
 {
@@ -54,6 +61,11 @@ uint CoarseFlatIndex(int3 coarseCell)
     return (uint)(coarseCell.x + coarseCell.z * TSVGI_COARSE_X + coarseCell.y * (TSVGI_COARSE_X * TSVGI_COARSE_Z));
 }
 
+uint LightClusterIndex(int3 c)
+{
+    return (uint)(c.x + c.z * TSVGI_CLUSTER_X + c.y * (TSVGI_CLUSTER_X * TSVGI_CLUSTER_Z));
+}
+
 bool IsCellInBounds(int3 cell)
 {
     return cell.x >= 0 && cell.x < TSVGI_VOXEL_X &&
@@ -63,7 +75,6 @@ bool IsCellInBounds(int3 cell)
 
 uint PackAlbedoConfidence(float3 linearColor, uint confidence)
 {
-    // Store gamma-2.0 approximate perceptual RGB8 for better dark-surface precision
     float3 enc = sqrt(saturate(linearColor));
     uint r = (uint)round(enc.r * 255.0);
     uint g = (uint)round(enc.g * 255.0);
@@ -75,7 +86,7 @@ uint PackAlbedoConfidence(float3 linearColor, uint confidence)
 float3 UnpackAlbedo(uint packed)
 {
     if (packed == 0u)
-        return float3(0.28, 0.25, 0.22); // Neutral warm stone fallback
+        return float3(0.28, 0.25, 0.22);
     float3 enc = float3(
         (float)(packed & 255u),
         (float)((packed >> 8) & 255u),
@@ -83,7 +94,6 @@ float3 UnpackAlbedo(uint packed)
     return enc * enc;
 }
 
-// Pack linear HDR direct+emissive radiance [0..12] into R8G8B8 (sqrt-compressed) + A8 tick stamp (1..255; 0 = empty)
 uint PackDirectRadiance(float3 linearRad, uint tickStamp)
 {
     float3 enc = sqrt(saturate(max(linearRad, 0.0) * (1.0 / 12.0)));
@@ -135,13 +145,11 @@ float3 OctDecode(float2 p)
     return normalize(v);
 }
 
-// Interior texel index (1..innerSize) -> octahedral [-1, 1] at exact texel center
 float2 InteriorTexelToOct(uint2 localCoord, uint innerSize)
 {
     return (((float2(localCoord) - 0.5) / float(innerSize)) * 2.0) - 1.0;
 }
 
-// Exact octahedral folding border source for localCoord on perimeter of (innerSize+2)^2 tile
 uint2 OctBorderSource(uint2 localCoord, uint innerSize)
 {
     uint M = innerSize + 1u;
@@ -161,9 +169,6 @@ uint2 OctBorderSource(uint2 localCoord, uint innerSize)
     return uint2(M - localCoord.x, innerSize);
 }
 
-// -----------------------------------------------------------------------------
-// Spherical Fibonacci ray direction (with uniform random rotation matrix)
-// -----------------------------------------------------------------------------
 float3 SphericalFibonacci(uint i, uint n)
 {
     const float PHI = 1.6180339887498948;
@@ -223,9 +228,6 @@ float2 ProbeDistanceUV(uint probeIdx, float3 dir)
     return texel * float2(1.0 / float(TSVGI_DIST_ATLAS_W), 1.0 / float(TSVGI_DIST_ATLAS_H));
 }
 
-// -----------------------------------------------------------------------------
-// Analytical Trilight Sky / Ambient Evaluation
-// -----------------------------------------------------------------------------
 float3 EvalAnalyticalAmbient(float3 N, float3 skyCol, float3 eqCol, float3 gndCol)
 {
     float ny = clamp(N.y, -1.0, 1.0);
@@ -234,6 +236,10 @@ float3 EvalAnalyticalAmbient(float3 N, float3 skyCol, float3 eqCol, float3 gndCo
 
 // -----------------------------------------------------------------------------
 // DDGI Volume Sampling (Majercik et al. 2019/2021 + Chebyshev Visibility)
+// state.w conventions:
+//   < 0.0  : trapped/inactive inside solid wall (skipped)
+//   0.25   : freshly scrolled, waiting for first trace (skipped -> zero pop-in!)
+//   >= 1.0 : traced valid probe (smoothly fades weight in on first trace, full at >= 1.5)
 // -----------------------------------------------------------------------------
 float3 DDGISampleIrradiance(
     float3 worldPos,
@@ -247,7 +253,8 @@ float3 DDGISampleIrradiance(
     Texture2D<float4> irrAtlas,
     Texture2D<float2> distAtlas,
     SamplerState linearClamp,
-    StructuredBuffer<float4> probeStates)
+    StructuredBuffer<float4> probeStates,
+    out float validConfidence)
 {
     float3 surfaceBias = N * normalBias + V * viewBias;
     float3 biasedPos = worldPos + surfaceBias;
@@ -259,6 +266,7 @@ float3 DDGISampleIrradiance(
 
     float3 sumIrr = float3(0.0, 0.0, 0.0);
     float sumWeight = 0.0;
+    float readySum = 0.0;
 
     [unroll]
     for (int i = 0; i < 8; ++i)
@@ -270,23 +278,21 @@ float3 DDGISampleIrradiance(
         uint probeIdx = StorageCoordToProbeIndex(storageCoord);
 
         float4 pState = probeStates[probeIdx];
-        if (pState.w < 0.5)
+        if (pState.w < 0.8)
             continue;
+
+        float3 tri = lerp(1.0 - alpha, alpha, float3(offset));
+        float trilinearWeight = max(0.001, tri.x * tri.y * tri.z);
+        readySum += trilinearWeight;
 
         float3 probePos = probeOrigin + float3(gridCoord) * probeSpacing + pState.xyz;
 
-        // Trilinear spatial weight
-        float3 tri = lerp(1.0 - alpha, alpha, float3(offset));
-        float trilinearWeight = max(0.001, tri.x * tri.y * tri.z);
-
-        // Smooth backface wrap shading using UNBIASED world position
         float3 toProbeUnbiased = probePos - worldPos;
         float unbiasedDist = length(toProbeUnbiased);
         float3 dirToProbeUnbiased = toProbeUnbiased * rcp(max(unbiasedDist, 1e-5));
         float wrap = (dot(dirToProbeUnbiased, N) + 1.0) * 0.5;
         float weight = (wrap * wrap) + 0.2;
 
-        // Chebyshev visibility test using BIASED position
         float3 biasedToProbe = probePos - biasedPos;
         float distToProbe = length(biasedToProbe);
         float3 dirFromProbe = -biasedToProbe * rcp(max(distToProbe, 1e-5));
@@ -303,7 +309,6 @@ float3 DDGISampleIrradiance(
         }
         weight *= max(0.05, chebyshev);
 
-        // Smoothly crush faint light-leak weights
         weight = max(1e-6, weight);
         const float crushThreshold = 0.2;
         if (weight < crushThreshold)
@@ -311,7 +316,6 @@ float3 DDGISampleIrradiance(
 
         weight *= trilinearWeight;
 
-        // Two-stage perceptual gamma decode (gamma=5 -> pow 2.5 here, square after normalization)
         float3 irr = irrAtlas.SampleLevel(linearClamp, ProbeIrradianceUV(probeIdx, N), 0).rgb;
         irr = pow(max(irr, 0.0), TSVGI_IRR_GAMMA * 0.5);
 
@@ -319,6 +323,7 @@ float3 DDGISampleIrradiance(
         sumWeight += weight;
     }
 
+    validConfidence = saturate(readySum * 2.0);
     if (sumWeight <= 1e-5)
         return float3(0.0, 0.0, 0.0);
 

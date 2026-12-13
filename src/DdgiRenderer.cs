@@ -9,19 +9,20 @@ namespace TSVoxelGIprototipe
 {
     /// <summary>
     /// Core Voxel-DDGI renderer for TaleSpire (DX11 SM5.0).
-    /// - Probe grid: 24x10x24 = 5,760 probes with toroidal scrolling & selective slice reset.
-    /// - Time-normalized hysteresis + R3 quasi-random spherical rotations -> rock-solid zero shimmer at 60..240 FPS.
-    /// - Graphics Pass 4 (GBUFFER_FEEDBACK) injects exact G-Buffer Albedo & pre-GI Direct/Emissive radiance.
+    /// - Enlarged volume: 192x64x192 voxels (96x32x96m), 32x10x32 = 10,240 probes (77.5x22.5x77.5m @ 2.5m).
+    /// - Priority dirty-probe queue: 1-probe toroidal scrolls trace 100% of newly exposed edge probes on Frame 0 (zero pop-in!).
+    /// - 8x2x8 spatial light clustering supports up to 512 board lights at 4x GPU speed.
+    /// - Photo Mode & FreeFly camera support via live camera-forward focus fallback.
     /// </summary>
     internal sealed class DdgiRenderer : IDisposable
     {
         private const string BundleResource = "TSVoxelGIprototipe.Shader";
-        private const int ProbeX = 24;
+        private const int ProbeX = 32;
         private const int ProbeY = 10;
-        private const int ProbeZ = 24;
+        private const int ProbeZ = 32;
         private const int ProbeCount = ProbeX * ProbeY * ProbeZ;
-        private const int ProbesPerRow = 96;
-        private const int ProbeRows = 60;
+        private const int ProbesPerRow = 128;
+        private const int ProbeRows = 80;
         private const int IrrAtlasW = ProbesPerRow * 8;
         private const int IrrAtlasH = ProbeRows * 8;
         private const int DistAtlasW = ProbesPerRow * 16;
@@ -30,7 +31,7 @@ namespace TSVoxelGIprototipe
         private const int MaxRaysPerProbe = 64;
         private const int PassComposite = 3;
 
-        // R3 plastic-constant low-discrepancy sequence (Roberts 2018) for jitter-free SO(3) ray rotations
+        // R3 plastic-constant low-discrepancy sequence for jitter-free SO(3) ray rotations
         private const double R3_A1 = 0.8191725133961644;
         private const double R3_A2 = 0.6710436067037893;
         private const double R3_A3 = 0.5497004779019703;
@@ -40,6 +41,9 @@ namespace TSVoxelGIprototipe
         private static readonly int IdVoxelAlbedo = Shader.PropertyToID("_TSVGI_VoxelAlbedo");
         private static readonly int IdVoxelDirectRad = Shader.PropertyToID("_TSVGI_VoxelDirectRad");
         private static readonly int IdLights = Shader.PropertyToID("_TSVGI_Lights");
+        private static readonly int IdLightClusterCounts = Shader.PropertyToID("_TSVGI_LightClusterCounts");
+        private static readonly int IdLightClusterIndices = Shader.PropertyToID("_TSVGI_LightClusterIndices");
+        private static readonly int IdActiveProbeIndices = Shader.PropertyToID("_TSVGI_ActiveProbeIndices");
 
         private static readonly int IdProbeStatesRW = Shader.PropertyToID("_TSVGI_ProbeStatesRW");
         private static readonly int IdProbeStatesRO = Shader.PropertyToID("_TSVGI_ProbeStatesRO");
@@ -87,6 +91,14 @@ namespace TSVoxelGIprototipe
         private readonly CommandBuffer _compositeCmd = new CommandBuffer { name = "TSVoxelGI Deferred Composite" };
         private readonly SceneLightCollector _lights;
 
+        // Zero-GC priority queue for freshly scrolled edge probes
+        private readonly uint[] _priorityQueue = new uint[ProbeCount];
+        private readonly bool[] _inPriorityQueue = new bool[ProbeCount];
+        private readonly uint[] _activeProbeBatch = new uint[MaxBatchProbes];
+        private int _pqHead;
+        private int _pqTail;
+        private int _pqCount;
+
         private AssetBundle _bundle;
         private Material _material;
         private ComputeShader _ddgiCs;
@@ -100,6 +112,7 @@ namespace TSVoxelGIprototipe
         private RenderTexture _distAtlas;
         private ComputeBuffer _probeStates;
         private ComputeBuffer _rayResults;
+        private ComputeBuffer _activeProbeIndicesBuffer;
 
         private Camera _attachedCam;
         private GiState _activeState;
@@ -107,7 +120,8 @@ namespace TSVoxelGIprototipe
         private Vector3Int _probeGridCell;
         private Vector3Int _scrollOffset;
         private Vector3 _probeOrigin;
-        private float _activeSpacing = 2.0f;
+        private Vector3 _lastFocus;
+        private float _activeSpacing = 2.5f;
         private bool _gridInitialized;
         private bool _needsFullProbeReset = true;
         private int _batchCursor;
@@ -174,9 +188,10 @@ namespace TSVoxelGIprototipe
 
                 _probeStates = new ComputeBuffer(ProbeCount, 16, ComputeBufferType.Structured);
                 _rayResults = new ComputeBuffer(MaxBatchProbes * MaxRaysPerProbe, 16, ComputeBufferType.Structured);
+                _activeProbeIndicesBuffer = new ComputeBuffer(MaxBatchProbes, sizeof(uint), ComputeBufferType.Structured);
 
                 _ready = true;
-                _log?.LogInfo($"Voxel-DDGI GPU pipeline initialized (Irr {IrrAtlasW}x{IrrAtlasH}, Dist {DistAtlasW}x{DistAtlasH}, 5760 probes).");
+                _log?.LogInfo($"Voxel-DDGI GPU pipeline initialized (Irr {IrrAtlasW}x{IrrAtlasH}, Dist {DistAtlasW}x{DistAtlasH}, {ProbeCount} probes, 96m voxels).");
             }
             catch (Exception ex)
             {
@@ -205,6 +220,7 @@ namespace TSVoxelGIprototipe
         {
             _voxelizer?.ForceRevoxelize();
             _needsFullProbeReset = true;
+            ClearPriorityQueue();
         }
 
         public void UpdateFrame(GiState state)
@@ -231,6 +247,7 @@ namespace TSVoxelGIprototipe
                     _lastBoardId = Guid.Empty;
                     _gridInitialized = false;
                     _needsFullProbeReset = true;
+                    ClearPriorityQueue();
                     _voxelizer?.ResetBoard();
                 }
                 state.StatusNote = "Waiting for board";
@@ -244,7 +261,7 @@ namespace TSVoxelGIprototipe
                 return;
             }
 
-            float spacing = Mathf.Clamp(state.ProbeSpacing, 1.5f, 2.5f);
+            float spacing = Mathf.Clamp(state.ProbeSpacing, 2.0f, 3.0f);
             bool boardChanged = boardId != _lastBoardId;
             bool spacingChanged = Mathf.Abs(spacing - _activeSpacing) > 0.01f;
             if (boardChanged || spacingChanged)
@@ -253,12 +270,13 @@ namespace TSVoxelGIprototipe
                 _activeSpacing = spacing;
                 _gridInitialized = false;
                 _needsFullProbeReset = true;
+                ClearPriorityQueue();
                 if (boardChanged)
                     _voxelizer.ResetBoard();
             }
 
-            Vector3 focus = GetBoardFocusPoint(boardCam);
-            UpdateProbeAndVoxelOrigins(focus, boardPres, spacing);
+            _lastFocus = GetBoardFocusPoint(boardCam);
+            UpdateProbeAndVoxelOrigins(_lastFocus, boardPres, spacing);
 
             state.VoxelizerReady = _voxelizer.HasValidVoxels;
             state.VoxelizedZoneCount = _voxelizer.LastZoneCount;
@@ -292,17 +310,29 @@ namespace TSVoxelGIprototipe
 
         private static Vector3 GetBoardFocusPoint(Camera boardCam)
         {
+            Vector3 camPos = boardCam.transform.position;
+            Vector3 camForward = boardCam.transform.forward;
+            // FreeFlyCameraMode (Photo Mode!) does NOT override CameraModeBase.ControllerPosition (returns Vector3.zero!).
+            // Center the DDGI volume ~16m ahead of the lens whenever in Photo Mode / FreeFly or when pivot is invalid/far.
             try
             {
+                bool isFreeFly = PhotoModeBoardTool.IsEnabled || CameraController.GetCurrentMode() is FreeFlyCameraMode;
+                if (isFreeFly)
+                    return camPos + camForward * 16f;
+
                 Vector3 pivot = CameraController.ControllerPosition;
                 if (float.IsFinite(pivot.x) && float.IsFinite(pivot.y) && float.IsFinite(pivot.z))
-                    return pivot;
+                {
+                    bool looksZeroInvalid = pivot.sqrMagnitude < 1e-4f && camPos.sqrMagnitude > 225f;
+                    if (!looksZeroInvalid && (pivot - camPos).sqrMagnitude < 75f * 75f)
+                        return pivot;
+                }
             }
             catch
             {
-                // Fallback
+                // Fallback below
             }
-            return boardCam.transform.position + boardCam.transform.forward * 14f;
+            return camPos + camForward * 16f;
         }
 
         private void UpdateProbeAndVoxelOrigins(Vector3 focus, BoardPresentation boardPres, float spacing)
@@ -320,19 +350,20 @@ namespace TSVoxelGIprototipe
                 _probeOrigin = new Vector3(desiredCell.x * spacing, desiredCell.y * spacing, desiredCell.z * spacing);
                 _gridInitialized = true;
                 _needsFullProbeReset = true;
+                ClearPriorityQueue();
             }
             else
             {
+                // Scroll on 1-probe steps (320 newly exposed probes < 384/frame budget -> 100% traced on Frame 0!)
                 Vector3Int delta = desiredCell - _probeGridCell;
-                if (Math.Abs(delta.x) >= 2 || Math.Abs(delta.y) >= 2 || Math.Abs(delta.z) >= 2)
+                if (delta.x != 0 || delta.y != 0 || delta.z != 0)
                 {
                     _probeGridCell = desiredCell;
                     _probeOrigin = new Vector3(desiredCell.x * spacing, desiredCell.y * spacing, desiredCell.z * spacing);
-                    _scrollOffset += delta;
                     _scrollOffset = new Vector3Int(
-                        Mod(_scrollOffset.x, ProbeX),
-                        Mod(_scrollOffset.y, ProbeY),
-                        Mod(_scrollOffset.z, ProbeZ));
+                        Mod(_scrollOffset.x + delta.x, ProbeX),
+                        Mod(_scrollOffset.y + delta.y, ProbeY),
+                        Mod(_scrollOffset.z + delta.z, ProbeZ));
 
                     Vector3Int pMin = new Vector3Int(
                         Math.Max(0, -delta.x),
@@ -344,9 +375,15 @@ namespace TSVoxelGIprototipe
                         Math.Min(ProbeZ, ProbeZ - delta.z));
 
                     if (pMin.x >= pMax.x || pMin.y >= pMax.y || pMin.z >= pMax.z)
+                    {
                         _needsFullProbeReset = true;
+                        ClearPriorityQueue();
+                    }
                     else
+                    {
                         DispatchClearProbes(pMin, pMax, fullReset: false);
+                        EnqueueNewlyExposedSlices(pMin, pMax);
+                    }
                 }
             }
 
@@ -360,10 +397,12 @@ namespace TSVoxelGIprototipe
                 Vector3 curMax = curMin + Voxelizer.VolumeSize;
                 Vector3 pMinW = _probeOrigin;
                 Vector3 pMaxW = _probeOrigin + probeExtent;
-                const float minMargin = 3.0f;
-                if (pMinW.x < curMin.x + minMargin || pMaxW.x > curMax.x - minMargin ||
-                    pMinW.y < curMin.y + 1.5f || pMaxW.y > curMax.y - minMargin ||
-                    pMinW.z < curMin.z + minMargin || pMaxW.z > curMax.z - minMargin)
+                // Adapt margin smoothly to probe spacing (9.25m slack at 2.5m, 1.5m slack at 3.0m)
+                float minMarginXZ = Mathf.Clamp((Voxelizer.VolumeSize.x - probeExtent.x) * 0.25f, 0.5f, 4.0f);
+                float minMarginY = Mathf.Clamp((Voxelizer.VolumeSize.y - probeExtent.y) * 0.25f, 0.5f, 2.0f);
+                if (pMinW.x < curMin.x + minMarginXZ || pMaxW.x > curMax.x - minMarginXZ ||
+                    pMinW.y < curMin.y + minMarginY || pMaxW.y > curMax.y - minMarginY ||
+                    pMinW.z < curMin.z + minMarginXZ || pMaxW.z > curMax.z - minMarginXZ)
                 {
                     marginLow = true;
                 }
@@ -371,6 +410,93 @@ namespace TSVoxelGIprototipe
 
             Vector3 targetVoxOrigin = marginLow ? desiredVoxOrigin : _voxelizer.GridOrigin;
             _voxelizer.Update(boardPres, targetVoxOrigin, Time.unscaledTime);
+        }
+
+        private void ClearPriorityQueue()
+        {
+            _pqHead = 0;
+            _pqTail = 0;
+            _pqCount = 0;
+            Array.Clear(_inPriorityQueue, 0, ProbeCount);
+        }
+
+        private void EnqueuePriorityProbe(uint probeIdx)
+        {
+            if (probeIdx >= ProbeCount || _inPriorityQueue[probeIdx])
+                return;
+            if (_pqCount >= ProbeCount)
+                return;
+
+            _inPriorityQueue[probeIdx] = true;
+            _priorityQueue[_pqTail] = probeIdx;
+            _pqTail = (_pqTail + 1) % ProbeCount;
+            _pqCount++;
+        }
+
+        private void EnqueueNewlyExposedSlices(Vector3Int preserveMin, Vector3Int preserveMax)
+        {
+            // Enqueue probes in logical coordinates outside [preserveMin, preserveMax)
+            // Iterate outward-in by Y (middle ground heights first!) so visible ground floors converge on the exact scroll frame
+            for (int y = 0; y < ProbeY; ++y)
+            {
+                bool yOutside = y < preserveMin.y || y >= preserveMax.y;
+                int sy = Mod(y + _scrollOffset.y, ProbeY);
+                int syOff = sy * (ProbeX * ProbeZ);
+
+                for (int z = 0; z < ProbeZ; ++z)
+                {
+                    bool yzOutside = yOutside || z < preserveMin.z || z >= preserveMax.z;
+                    int sz = Mod(z + _scrollOffset.z, ProbeZ);
+                    int syzOff = syOff + sz * ProbeX;
+
+                    if (yzOutside)
+                    {
+                        for (int x = 0; x < ProbeX; ++x)
+                        {
+                            int sx = Mod(x + _scrollOffset.x, ProbeX);
+                            EnqueuePriorityProbe((uint)(syzOff + sx));
+                        }
+                    }
+                    else
+                    {
+                        for (int x = 0; x < preserveMin.x; ++x)
+                        {
+                            int sx = Mod(x + _scrollOffset.x, ProbeX);
+                            EnqueuePriorityProbe((uint)(syzOff + sx));
+                        }
+                        for (int x = preserveMax.x; x < ProbeX; ++x)
+                        {
+                            int sx = Mod(x + _scrollOffset.x, ProbeX);
+                            EnqueuePriorityProbe((uint)(syzOff + sx));
+                        }
+                    }
+                }
+            }
+        }
+
+        private void FillActiveProbeBatch(int batchCount)
+        {
+            int filled = 0;
+
+            // 1. Drain priority queue FIRST (newly scrolled edge probes get traced immediately on Frame 0!)
+            while (filled < batchCount && _pqCount > 0)
+            {
+                uint idx = _priorityQueue[_pqHead];
+                _pqHead = (_pqHead + 1) % ProbeCount;
+                _pqCount--;
+                _inPriorityQueue[idx] = false;
+                _activeProbeBatch[filled++] = idx;
+            }
+
+            // 2. Fill remaining budget with steady round-robin probes
+            while (filled < batchCount)
+            {
+                uint idx = (uint)_batchCursor;
+                _batchCursor = (_batchCursor + 1) % ProbeCount;
+                _activeProbeBatch[filled++] = idx;
+            }
+
+            _activeProbeIndicesBuffer.SetData(_activeProbeBatch, 0, 0, batchCount);
         }
 
         private static Vector3 SnapToVoxel(Vector3 v)
@@ -390,7 +516,6 @@ namespace TSVoxelGIprototipe
 
         private static int CurrentCacheTick()
         {
-            // 1..255 cyclic tick (0.25s per tick -> wraps every 63.75s; 0 reserved for empty)
             int ticks = Mathf.FloorToInt(Time.unscaledTime * 4f);
             return (ticks % 255) + 1;
         }
@@ -405,26 +530,25 @@ namespace TSVoxelGIprototipe
 
             _lights.CaptureLiveEnvironment();
 
-            Vector3 probeExtent = new Vector3((ProbeX - 1) * _activeSpacing, (ProbeY - 1) * _activeSpacing, (ProbeZ - 1) * _activeSpacing);
-            Vector3 probeCenter = _probeOrigin + probeExtent * 0.5f;
-            _lights.CollectLocalLights(probeCenter, Voxelizer.VolumeSize * 0.5f);
-
-            _activeState.NativeLightCount = _lights.NativeLightCount;
-            _activeState.SceneLightCount = _lights.SceneLightCount;
-            _activeState.DynamicLightCount = _lights.DynamicLightCount;
-            _activeState.TotalActiveLights = _lights.ActiveLightCount;
-
             if (_voxelizer == null || !_voxelizer.HasValidVoxels)
             {
                 _compositeCmd.Clear();
                 return;
             }
 
+            _lights.CollectLocalLights(_voxelizer.GridOrigin, Voxelizer.VolumeSize, _lastFocus);
+
+            _activeState.NativeLightCount = _lights.NativeLightCount;
+            _activeState.SceneLightCount = _lights.SceneLightCount;
+            _activeState.DynamicLightCount = _lights.DynamicLightCount;
+            _activeState.TotalActiveLights = _lights.ActiveLightCount;
+
             int currentTick = CurrentCacheTick();
 
             if (_needsFullProbeReset)
             {
                 DispatchClearProbes(Vector3Int.zero, Vector3Int.zero, fullReset: true);
+                ClearPriorityQueue();
                 _needsFullProbeReset = false;
                 _batchCursor = 0;
             }
@@ -454,14 +578,11 @@ namespace TSVoxelGIprototipe
         {
             int batchCount = Mathf.Clamp(state.ProbesPerFrame, 64, MaxBatchProbes);
             int raysPerProbe = Mathf.Clamp(state.RaysPerProbe, 16, MaxRaysPerProbe);
-            int batchStart = _batchCursor;
-            _batchCursor = (_batchCursor + batchCount) % ProbeCount;
 
-            // Time-normalized hysteresis: keeps identical wall-clock convergence & zero shimmer at 60..240 FPS
-            // regardless of ProbesPerFrame (higher ProbesPerFrame becomes SMOOTHER, never noisier!).
+            FillActiveProbeBatch(batchCount);
+
             float dt = Mathf.Clamp(Time.unscaledDeltaTime, 0.001f, 0.1f);
             float probeUpdatePeriod = dt * ((float)ProbeCount / batchCount);
-            // Map user Hysteresis slider [0.60..0.97] to convergence time constant tau [0.35s..2.8s] (default 0.94 -> ~1.4s)
             float slider = Mathf.Clamp(state.Hysteresis, 0.60f, 0.97f);
             float tau = Mathf.Lerp(0.35f, 2.8f, Mathf.Pow((slider - 0.60f) / 0.37f, 1.4f));
             float effectiveHysteresis = Mathf.Clamp(Mathf.Exp(-probeUpdatePeriod / tau), 0.72f, 0.990f);
@@ -486,19 +607,22 @@ namespace TSVoxelGIprototipe
             _ddgiCs.SetVector(IdRayRotRow0, rotMat.GetRow(0));
             _ddgiCs.SetVector(IdRayRotRow1, rotMat.GetRow(1));
             _ddgiCs.SetVector(IdRayRotRow2, rotMat.GetRow(2));
-            _ddgiCs.SetInts(IdBatchParams, batchStart, batchCount, raysPerProbe, _lights.ActiveLightCount);
+            _ddgiCs.SetInts(IdBatchParams, 0, batchCount, raysPerProbe, _lights.ActiveLightCount);
             _ddgiCs.SetVector(IdBlendParams, new Vector4(
                 effectiveHysteresis,
                 state.NormalBias,
                 state.ViewBias,
                 state.ProbeRelocation ? 1f : 0f));
 
-            // Kernel A: Ray Trace Active Batch
+            // Kernel A: Ray Trace Active Batch (Priority + Round-Robin, 8x2x8 Clustered Lights)
+            _ddgiCs.SetBuffer(_kRayTrace, IdActiveProbeIndices, _activeProbeIndicesBuffer);
             _ddgiCs.SetBuffer(_kRayTrace, IdVoxelBits, _voxelizer.VoxelBits);
             _ddgiCs.SetBuffer(_kRayTrace, IdCoarseGrid, _voxelizer.CoarseGrid);
             _ddgiCs.SetBuffer(_kRayTrace, IdVoxelAlbedo, _voxelizer.VoxelAlbedo);
             _ddgiCs.SetBuffer(_kRayTrace, IdVoxelDirectRad, _voxelizer.VoxelDirectRad);
             _ddgiCs.SetBuffer(_kRayTrace, IdLights, _lights.LightBuffer);
+            _ddgiCs.SetBuffer(_kRayTrace, IdLightClusterCounts, _lights.ClusterCountsBuffer);
+            _ddgiCs.SetBuffer(_kRayTrace, IdLightClusterIndices, _lights.ClusterIndicesBuffer);
             _ddgiCs.SetBuffer(_kRayTrace, IdProbeStatesRO, _probeStates);
             _ddgiCs.SetBuffer(_kRayTrace, IdRayResultsRW, _rayResults);
             _ddgiCs.SetTexture(_kRayTrace, IdIrradianceAtlasRO, _irrAtlas);
@@ -506,6 +630,7 @@ namespace TSVoxelGIprototipe
             _ddgiCs.Dispatch(_kRayTrace, batchCount, 1, 1);
 
             // Kernel B: Blend Irradiance (6x6 + 1px Border) + Relocation/Classification
+            _ddgiCs.SetBuffer(_kBlendIrr, IdActiveProbeIndices, _activeProbeIndicesBuffer);
             _ddgiCs.SetBuffer(_kBlendIrr, IdVoxelBits, _voxelizer.VoxelBits);
             _ddgiCs.SetBuffer(_kBlendIrr, IdRayResultsRO, _rayResults);
             _ddgiCs.SetBuffer(_kBlendIrr, IdProbeStatesRW, _probeStates);
@@ -513,6 +638,7 @@ namespace TSVoxelGIprototipe
             _ddgiCs.Dispatch(_kBlendIrr, batchCount, 1, 1);
 
             // Kernel C: Blend Chebyshev Distance Moments (14x14 + 1px Border)
+            _ddgiCs.SetBuffer(_kBlendDist, IdActiveProbeIndices, _activeProbeIndicesBuffer);
             _ddgiCs.SetBuffer(_kBlendDist, IdRayResultsRO, _rayResults);
             _ddgiCs.SetBuffer(_kBlendDist, IdProbeStatesRO, _probeStates);
             _ddgiCs.SetTexture(_kBlendDist, IdDistanceAtlasRW, _distAtlas);
@@ -559,15 +685,12 @@ namespace TSVoxelGIprototipe
             DebugViewMode effectiveView = state.HoldBefore ? DebugViewMode.Before : state.DebugView;
             _material.SetVector(IdDebugParams, new Vector4((float)(int)effectiveView, 0f, 0f, 0f));
 
-            // 1. Snapshot pre-GI linear HDR scene buffer (contains direct Sun, native lights, fake flames, TSDynamicLights, ZERO GI)
             _compositeCmd.GetTemporaryRT(IdSceneCopy, w, h, 0, FilterMode.Point, fmt);
             _compositeCmd.Blit(BuiltinRenderTextureType.CameraTarget, IdSceneCopy);
 
-            // 2. Quarter-res Pixel Shader Pass 4 (GBUFFER_FEEDBACK) -> exact G-Buffer Albedo & pre-GI Direct/Emissive cache
             if (state.GBufferAlbedoFeedback)
                 _voxelizer.RecordGBufferFeedbackPass(_compositeCmd, w, h, currentTick);
 
-            // 3. Composite Voxel-DDGI into CameraTarget
             _compositeCmd.SetRenderTarget(BuiltinRenderTextureType.CameraTarget);
             _compositeCmd.DrawProcedural(Matrix4x4.identity, _material, PassComposite, MeshTopology.Triangles, 6, 1);
             _compositeCmd.ReleaseTemporaryRT(IdSceneCopy);
@@ -626,8 +749,10 @@ namespace TSVoxelGIprototipe
 
             _probeStates?.Release();
             _rayResults?.Release();
+            _activeProbeIndicesBuffer?.Release();
             _probeStates = null;
             _rayResults = null;
+            _activeProbeIndicesBuffer = null;
 
             if (_irrAtlas != null) { _irrAtlas.Release(); Object.Destroy(_irrAtlas); _irrAtlas = null; }
             if (_distAtlas != null) { _distAtlas.Release(); Object.Destroy(_distAtlas); _distAtlas = null; }

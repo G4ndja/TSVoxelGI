@@ -289,31 +289,36 @@ Shader "Hidden/TSVoxelGI/Pipeline"
                     return float4(sceneSample.rgb * 0.25 + float3(0.25, 0.03, 0.03) + edge * 0.5, sceneSample.a);
                 }
 
-                // Smooth fade near probe volume borders
+                // Smooth wide fade near probe volume borders (4.0 * spacing = ~10m smoothstep feather, zero hard edge!)
                 float3 volMin = _TSVGI_ProbeOrigin.xyz;
                 float3 volExtent = float3(TSVGI_PROBE_X - 1, TSVGI_PROBE_Y - 1, TSVGI_PROBE_Z - 1) * _TSVGI_ProbeSpacing.xyz;
                 float3 volMax = volMin + volExtent;
                 float3 distInside = min(worldPos - volMin, volMax - worldPos);
                 float minDistInside = min(distInside.x, min(distInside.y, distInside.z));
-                float edgeFade = saturate(minDistInside / max(_TSVGI_ProbeSpacing.x * 2.0, 1.0));
+                float fadeDist = max(_TSVGI_ProbeSpacing.x * 4.0, 2.0);
+                float edgeFade = smoothstep(0.0, fadeDist, minDistInside);
                 if (edgeFade <= 1e-4 && debugMode == 0)
                     return sceneSample;
 
                 float3 V = normalize(_WorldSpaceCameraPos - worldPos);
                 int3 scrollInt = int3(round(_TSVGI_ScrollOffset.xyz));
+                float probeReadyConf;
                 float3 giIrr = DDGISampleIrradiance(
                     worldPos, N, V,
                     _TSVGI_ProbeOrigin.xyz, _TSVGI_ProbeSpacing.xyz, scrollInt,
                     _TSVGI_CompositeParams.z, _TSVGI_CompositeParams.w,
                     _TSVGI_IrradianceAtlas, _TSVGI_DistanceAtlas, sampler_TSVGI_IrradianceAtlas,
-                    _TSVGI_ProbeStates);
+                    _TSVGI_ProbeStates, probeReadyConf);
+
+                // Smoothly blend out if surrounding probes haven't completed first trace yet (zero pop-in!)
+                float effFade = edgeFade * probeReadyConf;
 
                 if (debugMode == 1)
-                    return float4(giIrr * _TSVGI_CompositeParams.x * edgeFade, sceneSample.a);
+                    return float4(giIrr * _TSVGI_CompositeParams.x * effFade, sceneSample.a);
 
                 float3 vanillaAmb = EvalAnalyticalAmbient(N, _TSVGI_VanillaSky.rgb, _TSVGI_VanillaEquator.rgb, _TSVGI_VanillaGround.rgb);
-                float3 directEst = max(0.0, sceneSample.rgb - vanillaAmb * albedo * ao * (_TSVGI_CompositeParams.y * edgeFade));
-                float3 giContrib = giIrr * albedo * ao * (_TSVGI_CompositeParams.x * edgeFade);
+                float3 directEst = max(0.0, sceneSample.rgb - vanillaAmb * albedo * ao * (_TSVGI_CompositeParams.y * effFade));
+                float3 giContrib = giIrr * albedo * ao * (_TSVGI_CompositeParams.x * effFade);
 
                 return float4(directEst + giContrib, sceneSample.a);
             }
@@ -433,21 +438,52 @@ Shader "Hidden/TSVoxelGI/Pipeline"
                 if (nLen < 1e-4) return 0;
                 N *= rcp(nLen);
 
+                float3 albedo = gb0.rgb;
+                float3 sceneCol = tex2D(_TSVGI_SceneCopy, sampleUv).rgb;
+                float3 vanillaAmb = EvalAnalyticalAmbient(N, _TSVGI_VanillaSky.rgb, _TSVGI_VanillaEquator.rgb, _TSVGI_VanillaGround.rgb);
+                float3 directRad = max(0.0, sceneCol - vanillaAmb * albedo * gb0.a);
+
                 float voxelSize = _TSVGI_GridOriginSize.w;
                 int3 cell;
-                if (!TryFindSolidCell(worldPos, N, voxelSize, cell))
+                bool foundSolid = TryFindSolidCell(worldPos, N, voxelSize, cell);
+                bool emissiveNeighbor = false;
+
+                // Bright emissive flame / crystal subassets often have CastShadows == Off (not in _TSVGI_VoxelBits).
+                // Paint their glow onto an adjacent solid hearth/brazier/wall voxel so fake flames emit real GI!
+                if (!foundSolid && max(directRad.r, max(directRad.g, directRad.b)) > 1.0)
+                {
+                    int3 baseC = int3(floor((worldPos - _TSVGI_GridOriginSize.xyz) / voxelSize));
+                    static const int3 offsets[6] = {
+                        int3(0, -1, 0), int3(0, 1, 0),
+                        int3(1, 0, 0), int3(-1, 0, 0),
+                        int3(0, 0, 1), int3(0, 0, -1)
+                    };
+                    [unroll]
+                    for (int k = 0; k < 6; ++k)
+                    {
+                        int3 nc = baseC + offsets[k];
+                        if (IsCellInBounds(nc))
+                        {
+                            uint nf = VoxelFlatIndex(nc);
+                            if ((_TSVGI_VoxelBits[nf >> 5] & (1u << (nf & 31u))) != 0u)
+                            {
+                                cell = nc;
+                                foundSolid = true;
+                                emissiveNeighbor = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if (!foundSolid)
                     return 0;
 
                 uint flat = VoxelFlatIndex(cell);
 
-                // 1. Write exact G-Buffer Albedo (confidence 255)
-                float3 albedo = gb0.rgb;
-                _TSVGI_VoxelAlbedoUAV[flat] = PackAlbedoConfidence(albedo, 255u);
-
-                // 2. Extract pre-GI direct + emissive radiance from _TSVGI_SceneCopy (zero GI feedback loop!)
-                float3 sceneCol = tex2D(_TSVGI_SceneCopy, sampleUv).rgb;
-                float3 vanillaAmb = EvalAnalyticalAmbient(N, _TSVGI_VanillaSky.rgb, _TSVGI_VanillaEquator.rgb, _TSVGI_VanillaGround.rgb);
-                float3 directRad = max(0.0, sceneCol - vanillaAmb * albedo * gb0.a);
+                // Only overwrite voxel albedo when this pixel belongs directly to that solid surface
+                if (!emissiveNeighbor)
+                    _TSVGI_VoxelAlbedoUAV[flat] = PackAlbedoConfidence(albedo, 255u);
 
                 uint curTick = (uint)clamp(_TSVGI_FeedbackParams.z, 1.0, 255.0);
                 // Smoothly keep bright direct/emissive hotspots (like fireplace stones) while still updating across ticks

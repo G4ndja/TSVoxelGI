@@ -250,9 +250,9 @@ namespace TSVoxelGIprototipe
                 // Probe spacing selector
                 GUILayout.BeginHorizontal();
                 GUILayout.Label(ru ? "Шаг проб (м)" : "Spacing (m)", _labelStyle, GUILayout.Width(104f));
-                changed |= DrawFloatChip("1.5", 1.5f, ref _state.ProbeSpacing);
                 changed |= DrawFloatChip("2.0", 2.0f, ref _state.ProbeSpacing);
                 changed |= DrawFloatChip("2.5", 2.5f, ref _state.ProbeSpacing);
+                changed |= DrawFloatChip("3.0", 3.0f, ref _state.ProbeSpacing);
                 GUILayout.EndHorizontal();
 
                 changed |= DrawSlider(ru ? "Стабильность" : "Stability", ref _state.Hysteresis, 0.60f, 0.97f, 0.94f, "F2");
