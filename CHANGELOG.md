@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.4.7
+
+### English
+
+- Fixed missing light where a thin object and the visible floor share a voxel. Nearby probes on the visible side can now fill gaps in coverage.
+- Preserved more light when blending bright and dark probes in open areas. Kept the more conservative blend near obstacles.
+- Restored directional HDR feedback for light bouncing off surfaces. The mod measures direct light after accounting for environment reflections, limits glossy highlights and reads emission separately. An observation contributes only to its recorded face and expires off screen.
+- Added GPU checks for rows of low props at 1 m and 2 m spacing, sealed rooms, colored wall bounce, Final output and the Unity deferred camera.
+
+### Русский
+
+- Исправлены провалы освещения там, где тонкий объект и видимый пол попадали в один воксель. Недостающие данные восполняют ближайшие пробы с видимой стороны поверхности.
+- При смешивании светлых и тёмных проб на открытых участках сохраняется больше света. Вблизи препятствий действует более строгая защита от засветки.
+- Возвращён вклад освещённых поверхностей в HDR. Мод отделяет отражения окружения от прямого света, ограничивает глянцевые блики и отдельно учитывает свечение материала. Замер действует только со стороны освещённой грани и затухает после её ухода из кадра.
+- Добавлены проверки на видеокарте для рядов низких объектов с шагом проб 1 и 2 м, закрытой комнаты, цветного света от стены, итоговой картинки и отложенного рендеринга Unity.
+
 ## v0.4.6
 
 ### English
