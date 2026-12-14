@@ -385,7 +385,7 @@ Shader "Hidden/TSVoxelGI/Pipeline"
                     _TSVGI_ProbeOrigin.xyz, _TSVGI_ProbeSpacing.xyz, scrollInt,
                     probeCounts, probesPerRow, _TSVGI_AtlasInvSize,
                     _TSVGI_IrradianceAtlas, _TSVGI_DistanceAtlas, sampler_TSVGI_IrradianceAtlas,
-                    _TSVGI_ProbeStates, receiverDepth, probeReadyConf);
+                    _TSVGI_ProbeStates, receiverDepth, BiasClearance(worldPos, safeBiasedPos, bias), probeReadyConf);
 
                 // Smoothly blend out if surrounding probes haven't completed first trace yet (zero pop-in!)
                 float effFade = edgeFade * probeReadyConf;

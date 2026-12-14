@@ -286,6 +286,13 @@ float3 EvalAnalyticalAmbient(float3 N, float3 skyCol, float3 eqCol, float3 gndCo
 //   0.25   : freshly scrolled, waiting for first trace (skipped -> zero pop-in!)
 //   >= 1.0 : traced valid probe (smoothly fades weight in on first trace, full at >= 1.5)
 // -----------------------------------------------------------------------------
+float BiasClearance(float3 pos, float3 safePos, float3 desired)
+{
+    float3 moved = safePos - pos;
+    float fraction = (dot(moved, moved) + 1e-8) / (dot(desired, desired) + 1e-8);
+    return smoothstep(0.18, 0.86, fraction);
+}
+
 float3 DDGISampleIrradianceBiased(
     float3 worldPos,
     float3 biasedPos,
@@ -301,6 +308,7 @@ float3 DDGISampleIrradianceBiased(
     SamplerState linearClamp,
     StructuredBuffer<float4> probeStates,
     float receiverDepth,
+    float freePath,
     out float validConfidence)
 {
     float3 relPos = (biasedPos - probeOrigin) / probeSpacing;
@@ -311,6 +319,8 @@ float3 DDGISampleIrradianceBiased(
     float sumWeight = 0.0;
     float readySum = 0.0;
     float4 front = 0;
+    float3 sumRadiance = 0;
+    float sumLinearWeight = 0;
 
     [unroll]
     for (int i = 0; i < 8; ++i)
@@ -333,7 +343,8 @@ float3 DDGISampleIrradianceBiased(
         float3 toProbeUnbiased = probePos - worldPos;
         float unbiasedDist = length(toProbeUnbiased);
         float3 dirToProbeUnbiased = toProbeUnbiased * rcp(max(unbiasedDist, 1e-5));
-        float wrap = (dot(dirToProbeUnbiased, N) + 1.0) * 0.5;
+        float facing = dot(dirToProbeUnbiased, N);
+        float wrap = (facing + 1.0) * 0.5;
         float weight = (wrap * wrap) + 0.2;
 
         float3 biasedToProbe = probePos - biasedPos;
@@ -360,18 +371,22 @@ float3 DDGISampleIrradianceBiased(
         weight *= trilinearWeight;
 
         float3 irr = irrAtlas.SampleLevel(linearClamp, ProbeIrradianceUV(probeIdx, N, probesPerRow, atlasInvSize.xy), 0).rgb;
+        // Keep the perceptual estimate for contacts. In open space use
+        // linear irradiance, rejecting back-side samples relative to the
+        // biased receiver instead of suppressing all high-contrast lights.
         irr = pow(max(irr, 0.0), TSVGI_IRR_GAMMA * 0.5);
-
+        float frontWeight = weight * lerp(0.15, 1.0, smoothstep(-0.8, 0.0, -dot(dirFromProbe, N)));
+        sumRadiance += irr * irr * frontWeight;
+        sumLinearWeight += frontWeight;
         sumIrr += irr * weight;
         sumWeight += weight;
 
         // A thin prop can fill an entire receiver voxel. In this case the
         // probe sees the near face of that voxel, up to one cell in front
         // of the mesh. Keep a separate estimate on the outward hemisphere.
-        // No extra atlas lookups. Never admit hits farther than one cell.
+        // Only allow this estimate close to the visible surface.
         if (receiverDepth > 0.0)
         {
-            float facing = dot(dirToProbeUnbiased, N);
             float gap = (distToProbe - distMoments.x) * saturate(facing);
             float support = smoothstep(0.25, 0.75, facing) *
                 (1.0 - smoothstep(receiverDepth * 0.92, receiverDepth * 1.20, gap));
@@ -393,7 +408,8 @@ float3 DDGISampleIrradianceBiased(
         validConfidence = confidence;
     }
     result *= result;
-    return result;
+    float3 linearIrr = sumRadiance * rcp(max(sumLinearWeight, 1e-6));
+    return lerp(result, linearIrr, freePath * smoothstep(1e-5, 0.0035, sumLinearWeight));
 }
 
 #endif

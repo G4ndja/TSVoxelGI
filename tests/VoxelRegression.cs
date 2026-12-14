@@ -212,6 +212,19 @@ public class VoxelRegression
         Fill(dist, new Color(3, 9, 0, 1));
         // Lower 4 layers dim, upper 6 bright. Identical probes across X/Z.
         var dim = RT(W, H, RenderTextureFormat.ARGBHalf);
+        // All eight probes are equally visible across the two Y layers.
+        // The receiver normal is horizontal, so the brighter and darker
+        // layers should contribute in proportion to the interpolated area.
+        Fill(dim, Color.black);
+        Graphics.CopyTexture(dim, 0, 0, 0, 0, W, H * 4 / 10, irr, 0, 0, 0, 0);
+        Tex("_CameraGBufferTexture2", new Color(1, .5f, .5f, 1));
+        foreach (float fraction in new[] { .25f, .5f, .75f })
+        {
+            float mixed = Sample(new Vector3(.5f, fraction, .5f), 3, 1, 0, 0);
+            Log($"color mixed fraction={fraction:G4} received={mixed:G5}");
+            Check(Mathf.Abs(mixed - fraction) < .025f, "Visible light lost to interpolation");
+        }
+        Tex("_CameraGBufferTexture2", new Color(.8f, .9f, .5f, 1));
         Fill(dim, new Color(.42f, .42f, .42f, 1));
         Graphics.CopyTexture(dim, 0, 0, 0, 0, W, H * 4 / 10, irr, 0, 0, 0, 0);
         var a = new Vector3(.169f, .25f, .25f);
@@ -683,11 +696,6 @@ public class VoxelRegression
                 mean += raw[i];
             }
             Check(black < raw.Length / 1000 && unsupported < raw.Length / 1000, $"GI holes, step={step}, layout={mode}, black={black}, unsupported={unsupported}");
-            if (black > 0)
-            {
-                int bad = Array.FindIndex(raw, c => c.r < .02f);
-                Log($"patch x={bad % 128} z={bad / 128} raw={raw[bad]} confidence={coverage[bad]} bias={bias[bad]}");
-            }
             Log($"bed step={step} mode={mode} mean={mean / raw.Length} black={black} noSupport={unsupported} clipped={clipped} FinalDiff={diff / raw.Length:F4}");
         }
 
@@ -744,6 +752,50 @@ public class VoxelRegression
         avgTorch /= closed.Length;
         Log($"wall lamp only GI={avgTorch}");
         Check(avgTorch.r > .02f && avgTorch.r > 2f * avgTorch.b, "Lost analytical torch bounce");
+
+        // Same daylight and floor material, with and without a lit wall.
+        // Require a real warm shift towards the wall, not a uniform sky boost.
+        Bed(0);
+        for (int y = 16; y < 24; ++y)
+        for (int z = 20; z <= 44; ++z)
+            SetCell(24, y, z);
+        occ.SetData(bits);
+        low.SetData(coarse);
+        dd.SetInts(T + "BatchParams", 0, count, 48, 0);
+        dd.SetVector(T + "SunColor", Vector4.zero);
+        Warm(1f);
+        var outdoor = Area(0, 0);
+        var gold = new uint[V];
+        for (int y = 16; y < 24; ++y)
+        for (int z = 20; z <= 44; ++z)
+            gold[24 + X * (z + Z * y)] = measured;
+        surfaceLight.SetData(gold);
+        dd.SetVector(T + "BlendParams", new Vector4(1, .55f, .05f, 1));
+        Warm(1f);
+        var withWall = Area(0, 0);
+        Color nearGain = Color.clear, farGain = Color.clear;
+        for (int y = 0; y < 128; ++y)
+        for (int x = 0; x < 24; ++x)
+        {
+            int i = x + y * 128;
+            nearGain += withWall[i] - outdoor[i];
+            farGain += withWall[i + 104] - outdoor[i + 104];
+        }
+        nearGain /= 24 * 128;
+        farGain /= 24 * 128;
+        Log($"wall outdoors Final gain near={nearGain} far={farGain}");
+        Check(nearGain.r > .01f && nearGain.r > nearGain.b * 3 && nearGain.r > farGain.r * 2, "Outdoor bounce too weak or non-local");
+        dd.SetVector(T + "BlendParams", new Vector4(0, .55f, .05f, 1));
+        dd.SetVector(T + "SunColor", new Vector4(1, .62f, .3f, 1));
+        Warm(1f);
+        var sunlit = Area(0, 0);
+        Color sunGain = Color.clear;
+        for (int y = 0; y < 128; ++y)
+        for (int x = 0; x < 24; ++x)
+            sunGain += sunlit[x + y * 128] - outdoor[x + y * 128];
+        sunGain /= 24 * 128;
+        Log($"wall sun only Final gain near={sunGain}");
+        Check(sunGain.r > .005f && sunGain.r > sunGain.b * 2, "Missing analytical sunlight bounce");
 
         CameraBaseline();
     }
