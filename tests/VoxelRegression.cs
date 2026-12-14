@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.Collections.Generic;
 using UnityEditor;
+using TSVoxelGIprototipe;
 using UnityEngine;
 using UnityEngine.Rendering;
 using Object = UnityEngine.Object;
@@ -16,6 +17,11 @@ public class VoxelRegression
     ComputeBuffer occ, low, states, planes, alb, candidates;
     RenderTexture irr, dist, target;
     Material mat; ComputeShader dd; AssetBundle bundle;
+    struct BatchEntry
+    {
+        public uint Index;
+        public float Retention;
+    }
     static int checks;
     static void Check(bool ok, string message)
     {
@@ -36,7 +42,12 @@ public class VoxelRegression
         {
             a.Tests();
         }
-        finally { foreach (var b in a.bufs) b.Release(); foreach (var ob in a.toDestroy) Object.DestroyImmediate(ob); if (a.bundle) a.bundle.Unload(true); }
+        finally
+        {
+            foreach (var b in a.bufs) b.Release();
+            foreach (var ob in a.toDestroy) Object.DestroyImmediate(ob);
+            if (a.bundle) a.bundle.Unload(true);
+        }
         Log("PASSED " + checks + " checks");
     }
     ComputeBuffer Buf(int size, int stride = 4)
@@ -181,11 +192,13 @@ public class VoxelRegression
         mat.SetVector(T + "FeedbackParams", new Vector4(0, 0, 1, 0));
         var mid = new Vector3(.25f, .25f, .25f);
         Check(Mathf.Abs(Sample(mid) - 1) < .001f && Mathf.Abs(Sample(mid, 3, 0) - .5f) < .001f, "Constant field");
+        Check(Sample(mid, 3, 4) > .99f && Sample(mid, 3, 5) < .001f, "Confidence and unclipped bias");
         Log($"constant GI={Sample(mid):G6} final={Sample(mid, 3, 0):G6} before={Sample(mid, 3, 3):G6}");
         foreach (float age in new[] { .25f, -1, 12 })
         {
             Age(age);
             Check(Mathf.Abs(Sample(mid, 3, 0) - (age < 1 ? .1f : .5f)) < .001f, "Ambient fallback");
+            Check(Mathf.Abs(Sample(mid, 3, 4) - (age < 1 ? 0 : 1)) < .001f, "Probe confidence");
             Log($"age={age} GI={Sample(mid):G6} final={Sample(mid, 3, 0):G6}");
         }
         Fill(dist, new Color(.1f, .01f, 0, 1));
@@ -366,6 +379,35 @@ public class VoxelRegression
             Log($"sun at distance={blocker * .5f} result={Probe(-1).x:G6}");
         }
 
+        float tau = GiMath.HistoryTimeConstant(.97f);
+        float at60 = GiMath.Retention(1, 1 + 235.0 / 60, tau);
+        float at120 = GiMath.Retention(1, 1 + 235.0 / 120, tau);
+        Check(Mathf.Abs(at60 - at120 * at120) < 1e-5f && at60 < .25f, "History depends on FPS");
+        Check(GiMath.Retention(0, 1, tau) == 0 && GiMath.Retention(1, 120, tau) < .0001f, "Expired history");
+        Log($"history 235 frames at 60 FPS={at60:G5}, at 120 FPS={at120:G5}");
+
+        // Use the same matrices as TaleSpire's native point and spot volumes.
+        Layout(Vector3Int.zero);
+        dd.SetVector(T + "SunColor", Vector4.zero);
+        dd.SetInts(T + "BatchParams", 0, 1, 48, 1);
+        var ones = new uint[128];
+        for (int i = 0; i < ones.Length; ++i) ones[i] = 1;
+        counts.SetData(ones);
+        indices.SetData(new uint[4096]);
+        var pos = new Vector4(2.5f, .25f, .25f, 5f);
+        var point = GiMath.NativeCone(Matrix4x4.Scale(Vector3.one * 10), 5);
+        Check(point.w == -2, "Native point");
+        foreach (float angle in new[] { -90f, 90f })
+        {
+            var matrix = Matrix4x4.TRS(Vector3.zero, Quaternion.Euler(0, angle, 0), new Vector3(5, 5, 5));
+            var spot = GiMath.NativeCone(matrix, 5);
+            Check(Mathf.Abs(spot.w - Mathf.Sqrt(.5f)) < .0001f, "Native spot angle");
+            nl.SetData(new[] { pos, Vector4.one, spot });
+            float result = Probe(-1).x;
+            Log($"spot angle={angle} result={result:G6}");
+            Check(angle < 0 ? result > 0 : result == 0, "Native spot direction");
+        }
+
         // A mature probe must forget a stale wall according to its own retention.
         Age(10);
         var samples = new Vector4[64];
@@ -427,5 +469,46 @@ public class VoxelRegression
         voxel.Dispatch(compare, 12, 4, 12);
         low.GetData(coarse);
         Check(coarse[8 + 48 * (8 + 48 * 4)] == 0u, "Stable empty space must not invalidate again");
+
+        // Warm a previously invalidated slot through the complete DDGI pipeline.
+        // Index 31 is at the origin after the scroll. Slot 14 must remain untouched.
+        ids.SetData(new[] { new BatchEntry { Index = 31, Retention = .95f } });
+        dd.SetInts(T + "BatchParams", 0, 1, 48, 0);
+        dd.SetVector(T + "BlendParams", new Vector4(0, .55f, .05f, 1));
+        dd.SetVector(T + "SkyColor", Vector4.one);
+        dd.SetVector(T + "EquatorColor", Vector4.one);
+        dd.SetVector(T + "GroundColor", new Vector4(1, 1, 1, 0));
+        int relocate = dd.FindKernel("CSRelocateActiveProbes");
+        dd.SetBuffer(relocate, T + "ActiveProbeIndices", ids);
+        dd.SetBuffer(relocate, T + "VoxelBits", occ);
+        dd.SetBuffer(relocate, T + "ProbeStatesRW", states);
+        int blend = dd.FindKernel("CSBlendIrradianceAndRelocate");
+        dd.SetBuffer(blend, T + "ActiveProbeIndices", ids);
+        dd.SetBuffer(blend, T + "VoxelBits", occ);
+        dd.SetBuffer(blend, T + "RayResultsRO", rays);
+        dd.SetBuffer(blend, T + "ProbeStatesRW", states);
+        dd.SetTexture(blend, T + "IrradianceAtlasRW", irr);
+        Fill(irr, Color.black);
+        dd.Dispatch(relocate, 1, 1, 1);
+        dd.Dispatch(k, 1, 1, 1);
+        dd.Dispatch(blend, 1, 1, 1);
+        dd.Dispatch(kd, 1, 1, 1);
+        states.GetData(probes);
+        Check(probes[31].w == 1.5f && probes[14].w == 10f, "Wake up only the requested slot");
+        var lit = AsyncGPUReadback.Request(irr, 0, 31 * 8 + 3, 1, 3, 1, 0, 1, TextureFormat.RGBAFloat);
+        lit.WaitForCompletion();
+        Check(!lit.hasError, "Read first trace");
+        float first = lit.GetData<Color>()[0].r;
+        // Sky radiance is directionally masked below the horizon. Compare against
+        // the same rays at zero retention rather than assuming a unit sky.
+        ids.SetData(new[] { new BatchEntry { Index = 31, Retention = 0 } });
+        Fill(irr, Color.white);
+        dd.Dispatch(blend, 1, 1, 1);
+        var reference = AsyncGPUReadback.Request(irr, 0, 31 * 8 + 3, 1, 3, 1, 0, 1, TextureFormat.RGBAFloat);
+        reference.WaitForCompletion();
+        Check(!reference.hasError, "Read reference trace");
+        float baseline = reference.GetData<Color>()[0].r;
+        Log($"first trace={first:G6}, zero retention={baseline:G6}");
+        Check(first > .5f && first <= 1.001f && Mathf.Abs(first - baseline) < .001f, "First trace should ignore old history");
     }
 }

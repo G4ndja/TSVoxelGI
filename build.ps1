@@ -32,7 +32,9 @@ $shaderSources = @(
     (Join-Path $Root 'shader\TSVoxelGIVoxel.compute'),
     (Join-Path $Root 'shader\TSVoxelGIDDGI.compute'),
     (Join-Path $Root 'shader\TSVoxelGI.shader'),
-    (Join-Path $Root 'shader\BuildVoxelGiShader.cs')
+    (Join-Path $Root 'shader\BuildVoxelGiShader.cs'),
+    (Join-Path $Root 'src\GiMath.cs'),
+    (Join-Path $Root 'tests\VoxelRegression.cs')
 )
 $shaderStale = -not (Test-Path -LiteralPath $BundleOut)
 if (-not $shaderStale) {
@@ -77,6 +79,7 @@ if ($RebuildShader -or $shaderStale) {
     '{"dependencies":{"com.unity.modules.assetbundle":"1.0.0","com.unity.modules.physics":"1.0.0"}}' |
         Set-Content -LiteralPath "$tmpProj/Packages/manifest.json" -Encoding ASCII
     'm_EditorVersion: 2021.3.28f1' | Set-Content -LiteralPath "$tmpProj/ProjectSettings/ProjectVersion.txt" -Encoding ASCII
+    Copy-Item -LiteralPath "$Root/src/GiMath.cs" -Destination "$tmpProj/Assets/Editor"
     Copy-Item -LiteralPath "$Root/tests/VoxelRegression.cs" -Destination "$tmpProj/Assets/Editor"
     Copy-Item (Join-Path $Root 'shader\TSVoxelGICommon.hlsl') (Join-Path $tmpProj 'Assets\TSVoxelGICommon.hlsl')
     Copy-Item (Join-Path $Root 'shader\TSVoxelGIVoxel.compute') (Join-Path $tmpProj 'Assets\TSVoxelGIVoxel.compute')
@@ -105,7 +108,7 @@ if ($RebuildShader -or $shaderStale) {
     if (!$proof -or (Select-String -LiteralPath $logFile -Pattern 'Shader error|error CS|^Compute shader .*not set|Kernel at index .* is invalid' -Quiet)) {
         throw "Shader or regression test failure. See $logFile"
     }
-    Write-Host $proof.Line
+    Select-String -LiteralPath $logFile -Pattern '^REGRESS ' | ForEach-Object { Write-Host $_.Line }
     Copy-Item -LiteralPath $builtBundle -Destination $BundleOut -Force
     $resolvedProject = (Resolve-Path -LiteralPath $tmpProj).Path
     if ((Split-Path -Parent $resolvedProject) -ne $tmpRoot -or (Split-Path -Leaf $resolvedProject) -notmatch '^ShaderBuild-[a-f0-9]{32}$') {

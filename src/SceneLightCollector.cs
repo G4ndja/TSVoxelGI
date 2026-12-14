@@ -121,18 +121,27 @@ namespace TSVoxelGIprototipe
         public SceneLightCollector(ManualLogSource log)
         {
             _log = log;
-            _lightBuffer = new ComputeBuffer(MaxLights, GiPointLightGpu.Stride, ComputeBufferType.Structured);
-            _clusterCountsBuffer = new ComputeBuffer(ClusterCount, sizeof(uint), ComputeBufferType.Structured);
-            _clusterIndicesBuffer = new ComputeBuffer(ClusterCount * MaxLightsPerCluster, sizeof(uint), ComputeBufferType.Structured);
+            try
+            {
+                _lightBuffer = new ComputeBuffer(MaxLights, GiPointLightGpu.Stride, ComputeBufferType.Structured);
+                _clusterCountsBuffer = new ComputeBuffer(ClusterCount, sizeof(uint), ComputeBufferType.Structured);
+                _clusterIndicesBuffer = new ComputeBuffer(ClusterCount * MaxLightsPerCluster, sizeof(uint), ComputeBufferType.Structured);
 
-            _lightBuffer.SetData(_lights);
-            _clusterCountsBuffer.SetData(_clusterCounts);
-            _clusterIndicesBuffer.SetData(_clusterIndices);
+                _lightBuffer.SetData(_lights);
+                _clusterCountsBuffer.SetData(_clusterCounts);
+                _clusterIndicesBuffer.SetData(_clusterIndices);
+            }
+            catch
+            {
+                Dispose();
+                throw;
+            }
         }
 
         public void NotifySceneChanged()
         {
-            _nextSceneLightScan = 0f;
+            // Coalesce zone notifications on busy boards. A scan enumerates every Light.
+            _nextSceneLightScan = Mathf.Min(_nextSceneLightScan, Time.unscaledTime + 0.2f);
         }
 
         public void CaptureLiveEnvironment()
@@ -385,7 +394,7 @@ namespace TSVoxelGIprototipe
             {
                 PositionRange = new Vector4(pos.x, pos.y, pos.z, range),
                 ColorIntensity = new Vector4(Mathf.Max(0f, ci.x), Mathf.Max(0f, ci.y), Mathf.Max(0f, ci.z), 1f),
-                DirectionCone = new Vector4(0f, -1f, 0f, -2f)
+                DirectionCone = GiMath.NativeCone(rd.LocalToWorld, range)
             };
 
             InsertLight(entry, pos, range, maxRgb, center, LightSourceKind.Native);
@@ -430,9 +439,7 @@ namespace TSVoxelGIprototipe
             for (int i = 0; i < _cachedSceneLights.Count; ++i)
             {
                 var lt = _cachedSceneLights[i];
-                if (lt == null || !lt.enabled || !lt.gameObject.activeInHierarchy)
-                    continue;
-                if (string.Equals(lt.gameObject.name, DynamicLightsNativeGoName, StringComparison.Ordinal))
+                if (lt == null || !lt.isActiveAndEnabled)
                     continue;
 
                 float range = lt.range;

@@ -7,7 +7,9 @@ namespace TSVoxelGIprototipe
         Final = 0,
         GiOnly = 1,
         Voxels = 2,
-        Before = 3
+        Before = 3,
+        Confidence = 4,
+        Bias = 5
     }
 
     internal enum GiStatusKind : byte
@@ -38,6 +40,7 @@ namespace TSVoxelGIprototipe
         public float ViewBias = 0.05f;
         public float ProbeSpacing = 2.0f;
         public int GiRadius = 32;
+        public int ActiveProbeCount, ActiveRadius;
         public int ProbesPerFrame = 384;
         public int RaysPerProbe = 48;
         public bool ProbeRelocation = true;

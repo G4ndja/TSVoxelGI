@@ -213,7 +213,7 @@ Shader "Hidden/TSVoxelGI/Pipeline"
             float4 _TSVGI_VanillaGround;
 
             float4 _TSVGI_CompositeParams; // x = giIntensity, y = ambientReplace, z = normalBias, w = viewBias
-            float4 _TSVGI_DebugParams;     // x = debugMode (0=Final,1=GIOnly,2=Voxels,3=Before), y = hasExactGBufferAmbient
+            float4 _TSVGI_DebugParams;     // x = debugMode (0=Final,1=GIOnly,2=Voxels,3=Before,4=Confidence,5=Bias), y = hasExactGBufferAmbient
 
             float3 SampleExactVanillaAmbient(float2 uv, float3 N, float3 albedo, float ao, float3 sceneRgb)
             {
@@ -359,6 +359,11 @@ Shader "Hidden/TSVoxelGI/Pipeline"
                             + V * min(_TSVGI_CompositeParams.w, spacing * 0.35);
                 float3 safeBiasedPos = ClipProbeBias(worldPos, bias, N, _TSVGI_GridOriginSize,
                     _TSVGI_VoxelBits, _TSVGI_SurfacePlanes, true);
+                if (debugMode == 5)
+                {
+                    float ratio = saturate(length(safeBiasedPos - worldPos) / max(length(bias), 1e-5));
+                    return float4(1.0 - ratio, ratio, 0.0, sceneSample.a);
+                }
                 int3 scrollInt = int3(round(_TSVGI_ScrollOffset.xyz));
                 float probeReadyConf;
                 float3 giIrr = DDGISampleIrradianceBiased(
@@ -370,6 +375,9 @@ Shader "Hidden/TSVoxelGI/Pipeline"
 
                 // Smoothly blend out if surrounding probes haven't completed first trace yet (zero pop-in!)
                 float effFade = edgeFade * probeReadyConf;
+
+                if (debugMode == 4)
+                    return float4(effFade.xxx, sceneSample.a);
 
                 if (debugMode == 1)
                     return float4(giIrr * _TSVGI_CompositeParams.x * effFade, sceneSample.a);

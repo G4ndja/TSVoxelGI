@@ -31,6 +31,7 @@ namespace TSVoxelGIprototipe
         private bool _lastStatsRu;
         private GiStatusKind _lastStatsKind;
         private int _lastStatsZones;
+        private int _lastProbes, _lastRadius, _lastBudget;
         private int _lastStatsTotalLights;
         private int _lastStatsNatLights;
         private int _lastStatsScnLights;
@@ -222,6 +223,10 @@ namespace TSVoxelGIprototipe
             DrawDebugBtn(ru ? "Только GI" : "GI Only", DebugViewMode.GiOnly);
             DrawDebugBtn(ru ? "Воксели" : "Voxels", DebugViewMode.Voxels);
             GUILayout.EndHorizontal();
+            GUILayout.BeginHorizontal();
+            DrawDebugBtn(ru ? "Доверие к GI" : "Confidence", DebugViewMode.Confidence);
+            DrawDebugBtn(ru ? "Смещение" : "Bias", DebugViewMode.Bias);
+            GUILayout.EndHorizontal();
 
             GUILayout.Space(4f);
             GUILayout.BeginHorizontal();
@@ -336,6 +341,8 @@ namespace TSVoxelGIprototipe
             if (_statsInit &&
                 _lastStatsRu == ru &&
                 _lastStatsKind == _state.StatusKind &&
+                _lastProbes == _state.ActiveProbeCount && _lastRadius == _state.ActiveRadius &&
+                _lastBudget == _state.ProbesPerFrame &&
                 _lastStatsZones == _state.VoxelizedZoneCount &&
                 _lastStatsTotalLights == _state.TotalActiveLights &&
                 _lastStatsNatLights == _state.NativeLightCount &&
@@ -348,6 +355,9 @@ namespace TSVoxelGIprototipe
             _statsInit = true;
             _lastStatsRu = ru;
             _lastStatsKind = _state.StatusKind;
+            _lastProbes = _state.ActiveProbeCount;
+            _lastRadius = _state.ActiveRadius;
+            _lastBudget = _state.ProbesPerFrame;
             _lastStatsZones = _state.VoxelizedZoneCount;
             _lastStatsTotalLights = _state.TotalActiveLights;
             _lastStatsNatLights = _state.NativeLightCount;
@@ -356,8 +366,15 @@ namespace TSVoxelGIprototipe
 
             string statusText = GetLocalizedStatus(_state.StatusKind, ru);
             _cachedStats = ru
-                ? $"Статус: {statusText} | Зон: {_lastStatsZones} | Свет: {_lastStatsTotalLights} (Нат:{_lastStatsNatLights} Сц:{_lastStatsScnLights} DL:{_lastStatsDlLights})"
-                : $"Status: {statusText} | Zones: {_lastStatsZones} | Lights: {_lastStatsTotalLights} (Nat:{_lastStatsNatLights} Scn:{_lastStatsScnLights} DL:{_lastStatsDlLights})";
+                ? $"{statusText} | Зон {_lastStatsZones} | Свет {_lastStatsTotalLights} (Нат {_lastStatsNatLights} Сц {_lastStatsScnLights} DL {_lastStatsDlLights})"
+                : $"{statusText} | Zones {_lastStatsZones} | Lights {_lastStatsTotalLights} (Nat {_lastStatsNatLights} Scn {_lastStatsScnLights} DL {_lastStatsDlLights})";
+            if (_lastProbes > 0 && _lastBudget > 0)
+            {
+                int frames = (_lastProbes + _lastBudget - 1) / _lastBudget;
+                _cachedStats += ru
+                    ? $"\n{_lastProbes} проб | Радиус {_lastRadius} м | Цикл ~{frames} кадр."
+                    : $"\n{_lastProbes} probes | Radius {_lastRadius} m | Cycle ~{frames} frames";
+            }
             return _cachedStats;
         }
 

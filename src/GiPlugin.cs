@@ -50,6 +50,8 @@ namespace TSVoxelGIprototipe
 
         private GiState _state;
         private DdgiRenderer _renderer;
+        private bool _renderFailed;
+        private float _disposeAt;
         private GiWindow _window;
         private DockButtonHost _dockButton;
         private LoginModBadge _loginBadge;
@@ -73,7 +75,6 @@ namespace TSVoxelGIprototipe
             ApplyConfigToState();
             Config.SettingChanged += OnConfigSettingChanged;
 
-            _renderer = new DdgiRenderer(Logger);
             _window = new GiWindow(_state, SaveStateToConfig, () => _renderer?.ForceRebuild());
             _dockButton = new DockButtonHost(ToggleWindow, () => _state != null && _state.Russian, Logger);
 
@@ -105,7 +106,7 @@ namespace TSVoxelGIprototipe
             _cfgMultiBounce = Config.Bind("GI", "MultiBounce", 0.72f, new ConfigDescription("Recursive multi-bounce feedback factor.", new AcceptableValueRange<float>(0f, 0.90f)));
 
             _cfgHysteresis = Config.Bind("DDGI", "Hysteresis", 0.97f, new ConfigDescription("Time-normalized temporal stability factor for probes.", new AcceptableValueRange<float>(0.60f, 0.97f)));
-            _cfgNormalBias = Config.Bind("DDGI", "NormalBias", 0.55f, new ConfigDescription("Voxel-scale surface normal bias (>0.5m voxel size) to prevent diamond Chebyshev self-shadowing.", new AcceptableValueRange<float>(0.05f, 1.00f)));
+            _cfgNormalBias = Config.Bind("DDGI", "NormalBias", 0.55f, new ConfigDescription("Maximum sampling offset along the surface normal, in meters. Clipped against obstacles.", new AcceptableValueRange<float>(0.05f, 1.00f)));
             _cfgViewBias = Config.Bind("DDGI", "ViewBias", 0.05f, new ConfigDescription("Camera view-ray bias (kept low for top-down isometric views to preserve roof/canopy shadows).", new AcceptableValueRange<float>(0f, 0.80f)));
             _migratedVoxelBiasV2 = Config.Bind("DDGI", "MigratedVoxelBiasDefaultsV2", false, "Internal one-time migration upgrading legacy 0.25/0.12 and interim 0.60/0.40 biases + 0.94 stability to 0.55/0.05 and 0.97.");
             if (!_migratedVoxelBiasV2.Value)
@@ -222,7 +223,51 @@ namespace TSVoxelGIprototipe
                 Config.Save();
             }
 
-            _renderer?.UpdateFrame(_state);
+            if (_state == null) return;
+            bool ready = DdgiRenderer.IsBoardReady(out Camera cam, out BoardPresentation board, out Guid boardId);
+            if (!_state.Enabled || !ready || cam.actualRenderingPath != RenderingPath.DeferredShading)
+            {
+                _state.StatusKind = !_state.Enabled ? GiStatusKind.Disabled :
+                    !ready ? GiStatusKind.WaitingForBoard : GiStatusKind.RequiresDeferred;
+                _state.ActiveProbeCount = _state.TotalActiveLights = _state.VoxelizedZoneCount = 0;
+                _state.NativeLightCount = _state.SceneLightCount = _state.DynamicLightCount = 0;
+                _state.DdgiReady = _state.VoxelizerReady = false;
+                _renderFailed = false;
+                if (_renderer == null) return;
+                if (_disposeAt == 0f)
+                {
+                    _renderer.DetachCamera();
+                    _renderer.ForceRebuild();
+                    _disposeAt = Time.unscaledTime + 4f;
+                }
+                if (!ready || Time.unscaledTime >= _disposeAt)
+                {
+                    _renderer.Dispose();
+                    _renderer = null;
+                }
+                return;
+            }
+
+            _disposeAt = 0f;
+            if (_renderFailed) return;
+            try
+            {
+                _renderer ??= new DdgiRenderer(Logger, _state);
+                if (_renderer.IsReady)
+                {
+                    _renderer.UpdateFrame(_state, cam, board, boardId);
+                    return;
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.LogError($"GI update failed. Toggle GI to retry. {ex}");
+            }
+            _renderer?.Dispose();
+            _renderer = null;
+            _renderFailed = true;
+            _state.DdgiReady = _state.VoxelizerReady = false;
+            _state.StatusKind = GiStatusKind.ShaderInitFailed;
         }
 
         private void HandleHotkey()
@@ -298,7 +343,10 @@ namespace TSVoxelGIprototipe
             if (_window != null)
                 _window.IsOpen = false;
             useGUILayout = false;
-            _renderer?.DetachCamera();
+            _renderer?.Dispose();
+            _renderer = null;
+            _renderFailed = false;
+            _disposeAt = 0f;
         }
 
         private void OnDestroy()
