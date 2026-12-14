@@ -70,6 +70,31 @@ uint PackAlbedoConfidence(float3 linearColor, uint confidence)
     return (a << 24) | (b << 16) | (g << 8) | r;
 }
 
+// One 32-bit entry per voxel. New samples compete by distance to the
+// cell centre. During resolve the priority byte becomes a countdown.
+// The low 24 bits always describe the same face and linear HDR value.
+uint SurfaceFace(float3 n)
+{
+    float3 a = abs(n);
+    if (a.x >= max(a.y, a.z)) return n.x >= 0 ? 0u : 1u;
+    if (a.y >= a.z) return n.y >= 0 ? 2u : 3u;
+    return n.z >= 0 ? 4u : 5u;
+}
+
+uint PackSurfaceLight(float3 radiance, float3 normal, uint rank)
+{
+    uint3 rgb = (uint3)round(sqrt(saturate(radiance * 0.125)) * 127.0);
+    return 0x80000000u | ((rank >> 1u) << 24u) | (SurfaceFace(normal) << 21u)
+        | (rgb.b << 14u) | (rgb.g << 7u) | rgb.r;
+}
+
+float3 ReadSurfaceLight(uint packed, float3 face)
+{
+    if (packed == 0u || ((packed >> 21u) & 7u) != SurfaceFace(face)) return 0.0;
+    float3 enc = float3(packed & 127u, (packed >> 7u) & 127u, (packed >> 14u) & 127u) / 127.0;
+    return enc * enc * (8.0 * saturate(float(packed >> 24u) / 4.0));
+}
+
 float3 UnpackAlbedo(uint packed)
 {
     if (packed == 0u)

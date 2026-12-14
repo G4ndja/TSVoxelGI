@@ -13,6 +13,7 @@ StructuredBuffer<uint> _TSVGI_VoxelBits;
 StructuredBuffer<uint> _TSVGI_CoarseGrid;
 StructuredBuffer<uint> _TSVGI_VoxelAlbedo;
 StructuredBuffer<uint> _TSVGI_SurfacePlanes;
+StructuredBuffer<uint> _TSVGI_SurfaceLight;
 
 StructuredBuffer<GiPointLight> _TSVGI_Lights;
 StructuredBuffer<uint> _TSVGI_LightClusterCounts;
@@ -61,7 +62,7 @@ float4 _TSVGI_RayRotRow1;
 float4 _TSVGI_RayRotRow2;
 
 uint4  _TSVGI_BatchParams;        // x = unused, y = batchCount, z = raysPerProbe (<=64), w = lightCount
-float4 _TSVGI_BlendParams;        // x = reserved, y = normalBias, z = viewBias, w = relocateEnabled (0/1)
+float4 _TSVGI_BlendParams;        // x = use surface lighting, y = normalBias, z = viewBias, w = relocateEnabled (0/1)
 
 // =============================================================================
 // Voxel Occupancy & 2-Level Coarse+Fine 3D DDA
@@ -549,12 +550,16 @@ void CSRayTraceProbes(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThread
         uint flatIdx = VoxelFlatIndex(hitCell);
         float3 albedo = min(UnpackAlbedo(_TSVGI_VoxelAlbedo[flatIdx]), 0.85);
 
-        // A colour seen by the camera cannot identify a diffuse emitter.
-        // Use the independent light lists and trace occlusion from the hit face.
+        float3 observed = 0.0;
+        if (_TSVGI_BlendParams.x > 0.5)
+            observed = ReadSurfaceLight(_TSVGI_SurfaceLight[flatIdx], hitNormal);
+        bool hasObservation = any(observed > 0);
+        // Identify the source even for muted sliders. Otherwise disabling
+        // Sun Bounce could route an observed sunlit wall to Torch Bounce.
         float sunBounceScale = _TSVGI_SunDirIntensity.w;
         bool sunActive = (_TSVGI_SunColor.w > 0.5);
         float3 rawSun = float3(0.0, 0.0, 0.0);
-        if (sunActive && sunBounceScale > 0.001)
+        if (sunActive && (sunBounceScale > 0.001 || hasObservation))
         {
             float3 sunDir = _TSVGI_SunDirIntensity.xyz;
             float ndl = dot(hitNormal, sunDir);
@@ -564,7 +569,7 @@ void CSRayTraceProbes(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThread
 
         float torchScale = _TSVGI_EquatorColor.w;
         float3 rawTorches = float3(0.0, 0.0, 0.0);
-        if (_TSVGI_BatchParams.w > 0u && torchScale > 0.001)
+        if (_TSVGI_BatchParams.w > 0u && (torchScale > 0.001 || hasObservation))
         {
             // Lookup 8x2x8 cluster cell containing hitPos
             float3 volSize = float3(TSVGI_VOXEL_X, TSVGI_VOXEL_Y, TSVGI_VOXEL_Z) * voxelSize;
@@ -626,6 +631,17 @@ void CSRayTraceProbes(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThread
         float3 sunSurf = albedo * (rawSun * sunBounceScale);
         float3 torchSurf = SpectralSoften(torchBounceAlbedo * (rawTorches * torchScale), 0.66);
         float3 directSurfRad = sunSurf + torchSurf;
+        if (hasObservation)
+        {
+            // The observation contains some of the same light as the analytic
+            // model. Only make up missing energy on this face, never add twice.
+            float3 energy = float3(0.2126, 0.7152, 0.0722);
+            float sunPower = dot(albedo * rawSun, energy);
+            float lampPower = dot(torchBounceAlbedo * rawTorches, energy);
+            float scale = lerp(torchScale, sunBounceScale, sunPower / max(sunPower + lampPower, 1e-5));
+            float3 extra = max(0.0, observed * scale - directSurfRad);
+            directSurfRad += 0.80 * extra;
+        }
 
         float multiBounce = _TSVGI_GroundColor.w;
         float3 prevBounce = float3(0.0, 0.0, 0.0);

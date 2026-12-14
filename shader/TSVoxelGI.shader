@@ -213,7 +213,7 @@ Shader "Hidden/TSVoxelGI/Pipeline"
             float4 _TSVGI_VanillaGround;
 
             float4 _TSVGI_CompositeParams; // x = giIntensity, y = ambientReplace, z = normalBias, w = viewBias
-            float4 _TSVGI_DebugParams;     // x = debugMode (0=Final,1=GIOnly,2=Voxels,3=Before,4=Confidence,5=Bias), y = hasExactGBufferAmbient
+            float4 _TSVGI_DebugParams;     // x = debugMode (0=Final,1=GIOnly,2=Voxels,3=Before,4=Confidence,5=Bias), y = hasExactGBufferAmbient, z = hasLightBaseline
 
             float3 SampleExactVanillaAmbient(float2 uv, float3 N, float3 albedo, float ao, float3 sceneRgb)
             {
@@ -406,8 +406,8 @@ Shader "Hidden/TSVoxelGI/Pipeline"
         }
 
         // =====================================================================
-        // Pass 4: Choose a deterministic diffuse sample for each cell. No
-        // screen radiance, highlights, reflection probes or third-party lighting.
+        // Pass 4: Albedo and diffuse lighting are reduced separately. The
+        // pre-light sample already includes reflections from the environment.
         Pass
         {
             Name "GBUFFER_FEEDBACK"
@@ -424,6 +424,13 @@ Shader "Hidden/TSVoxelGI/Pipeline"
             sampler2D _CameraGBufferTexture2;
             StructuredBuffer<uint> _TSVGI_VoxelBits;
             RWStructuredBuffer<uint> _TSVGI_FeedbackCandidates : register(u1);
+            RWStructuredBuffer<uint> _TSVGI_SurfaceLightRW : register(u2);
+            sampler2D _CameraGBufferTexture1;
+            sampler2D _TSVGI_GBufferAmbientCopy;
+            Texture2D<float4> _TSVGI_SceneCopy;
+            Texture2D<float4> _TSVGI_PreDirect;
+            float4 _TSVGI_DebugParams;
+            float4 _TSVGI_VanillaSky, _TSVGI_VanillaEquator, _TSVGI_VanillaGround;
             float4x4 _TSVGI_InvViewProj;
             float4 _TSVGI_GridOriginSize;
             float4 _TSVGI_FeedbackParams;
@@ -513,7 +520,29 @@ Shader "Hidden/TSVoxelGI/Pipeline"
                 float3 rel = (worldPos - _TSVGI_GridOriginSize.xyz) / _TSVGI_GridOriginSize.w;
                 float3 delta = rel - float3(cell) - 0.5;
                 uint rank = 255u - (uint)round(saturate(dot(delta, delta)) * 254.0);
-                InterlockedMax(_TSVGI_FeedbackCandidates[VoxelFlatIndex(cell)], PackAlbedoConfidence(gb0.rgb, rank));
+                uint idx = VoxelFlatIndex(cell);
+                InterlockedMax(_TSVGI_FeedbackCandidates[idx], PackAlbedoConfidence(gb0.rgb, rank));
+                if (_TSVGI_DebugParams.z < 0.5) return 0;
+
+                // Compare exactly the same source pixel, before GI and at
+                // BeforeLighting. Static reflections cancel in this difference.
+                int2 pixel = min(int2(sampleUv * _TSVGI_FeedbackParams.zw), int2(_TSVGI_FeedbackParams.zw) - 1);
+                float4 start = _TSVGI_PreDirect.Load(int3(int2(i.pos.xy), 0));
+                if (start.a < 0.5) return 0;
+                float3 gain = max(0.0, _TSVGI_SceneCopy.Load(int3(pixel, 0)).rgb - start.rgb);
+                float4 spec = tex2D(_CameraGBufferTexture1, sampleUv);
+                // Direct lighting may still include punctual highlights. Reject
+                // glossy/metallic samples, and bound the diffuse part by albedo.
+                float matte = (1.0 - smoothstep(0.32, 0.68, spec.a)) *
+                    (1.0 - smoothstep(0.09, 0.35, max(spec.r, max(spec.g, spec.b))));
+                float3 diffuse = min(gain, gb0.rgb * 2.5) * matte;
+                // Only the buffer recorded before reflections can confirm emission.
+                float3 ambient = EvalAnalyticalAmbient(N, _TSVGI_VanillaSky.rgb,
+                    _TSVGI_VanillaEquator.rgb, _TSVGI_VanillaGround.rgb);
+                float3 baked = tex2D(_TSVGI_GBufferAmbientCopy, sampleUv).rgb;
+                float3 emission = max(0.0, baked - max(0.35, 2.0 * ambient * gb0.rgb * max(1.0, _TSVGI_VanillaSky.w)));
+                float3 outgoing = diffuse + min(emission, 4.0);
+                InterlockedMax(_TSVGI_SurfaceLightRW[idx], PackSurfaceLight(outgoing, N, rank));
                 return 0;
             }
             ENDCG
@@ -561,6 +590,41 @@ Shader "Hidden/TSVoxelGI/Pipeline"
             float4 PreAoFrag(v2f i) : SV_Target
             {
                 return float4(0.0, 0.0, 0.0, tex2D(_CameraGBufferTexture0, i.uv).a);
+            }
+            ENDCG
+        }
+
+        // Pass 6. Read the same jittered pixel as pass 4 at quarter resolution.
+        Pass
+        {
+            Name "CAPTURE_PRE_DIRECT"
+            Cull Off ZWrite Off ZTest Always Blend Off
+            CGPROGRAM
+            #pragma target 5.0
+            #pragma vertex CaptureVert
+            #pragma fragment CaptureFrag
+            #include "UnityCG.cginc"
+
+            Texture2D<float4> _TSVGI_PreDirectSource;
+            float4 _TSVGI_FeedbackParams;
+            struct CaptureVarying { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
+
+            CaptureVarying CaptureVert(uint id : SV_VertexID)
+            {
+                const float2 corners[6] = { float2(0, 0), float2(0, 1), float2(1, 0),
+                    float2(1, 0), float2(0, 1), float2(1, 1) };
+                CaptureVarying o;
+                o.uv = corners[id];
+                float2 ndc = o.uv * 2.0 - 1.0;
+                o.pos = float4(ndc.x, ndc.y * _ProjectionParams.x, 0, 1);
+                return o;
+            }
+
+            float4 CaptureFrag(CaptureVarying i) : SV_Target
+            {
+                float2 uv = saturate(i.uv + _TSVGI_FeedbackParams.xy);
+                int2 pixel = min(int2(uv * _TSVGI_FeedbackParams.zw), int2(_TSVGI_FeedbackParams.zw) - 1);
+                return float4(_TSVGI_PreDirectSource.Load(int3(pixel, 0)).rgb, 1.0);
             }
             ENDCG
         }

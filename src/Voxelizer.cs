@@ -116,6 +116,9 @@ namespace TSVoxelGIprototipe
         private ComputeBuffer _voxelAlbedo;
         private ComputeBuffer _surfacePlanes;
         private ComputeBuffer _voxelScratch;
+        private static readonly int IdSurfaceLightRW = Shader.PropertyToID("_TSVGI_SurfaceLightRW");
+        private ComputeBuffer _surfaceLight;
+        public ComputeBuffer SurfaceLight => _surfaceLight;
         private RenderTexture _dummyTarget;
 
         // Pooled indirect draw buffers & catalog cache
@@ -181,6 +184,7 @@ namespace TSVoxelGIprototipe
                 _coarseGrid = new ComputeBuffer(CoarseCount, sizeof(uint), ComputeBufferType.Structured);
                 _voxelAlbedo = new ComputeBuffer(VoxelCount, sizeof(uint), ComputeBufferType.Structured);
                 _surfacePlanes = new ComputeBuffer(VoxelCount, sizeof(uint), ComputeBufferType.Structured);
+                _surfaceLight = new ComputeBuffer(VoxelCount, sizeof(uint), ComputeBufferType.Structured);
                 _voxelScratch = new ComputeBuffer(VoxelCount, sizeof(uint), ComputeBufferType.Structured);
 
                 _dummyTarget = new RenderTexture(RasterW, RasterH_Z, 0, RenderTextureFormat.R8, RenderTextureReadWrite.Linear)
@@ -213,6 +217,8 @@ namespace TSVoxelGIprototipe
             _voxelCs.SetBuffer(_kClear, IdSurfacePlanesRW, _surfacePlanes);
 
             _voxelCs.SetBuffer(_kClear, IdFeedbackCandidates, _voxelScratch);
+            _voxelCs.SetBuffer(_kClear, IdSurfaceLightRW, _surfaceLight);
+            _voxelCs.SetBuffer(_kResolve, IdSurfaceLightRW, _surfaceLight);
             _voxelCs.SetBuffer(_kResolve, IdFeedbackCandidates, _voxelScratch);
             _voxelCs.SetBuffer(_kResolve, IdVoxelAlbedoRW, _voxelAlbedo);
 
@@ -578,8 +584,8 @@ namespace TSVoxelGIprototipe
             _material.SetVector(IdFeedbackParams, new Vector4(
                 jx / Math.Max(1, screenW),
                 jy / Math.Max(1, screenH),
-                0f,
-                0f));
+                screenW,
+                screenH));
         }
 
         public void RecordGBufferFeedbackPass(CommandBuffer cmd, int screenW, int screenH)
@@ -595,6 +601,7 @@ namespace TSVoxelGIprototipe
             cmd.SetRenderTarget(IdFeedbackDummy);
             cmd.ClearRandomWriteTargets();
             cmd.SetRandomWriteTarget(1, _voxelScratch, false);
+            cmd.SetRandomWriteTarget(2, _surfaceLight, false);
             cmd.DrawProcedural(Matrix4x4.identity, _material, PassFeedback, MeshTopology.Triangles, 6, 1);
             cmd.ClearRandomWriteTargets();
             cmd.ReleaseTemporaryRT(IdFeedbackDummy);
@@ -799,6 +806,7 @@ namespace TSVoxelGIprototipe
             _voxelAlbedo?.Release();
             _surfacePlanes?.Release();
             _voxelScratch?.Release();
+            _surfaceLight?.Release();
             _offsetBuffer?.Release();
             _transforms?.Release();
             _argsTemplate?.Dispose();
@@ -809,6 +817,7 @@ namespace TSVoxelGIprototipe
             _voxelAlbedo = null;
             _surfacePlanes = null;
             _voxelScratch = null;
+            _surfaceLight = null;
             _offsetBuffer = null;
             _transforms = null;
             _argsTemplate = null;

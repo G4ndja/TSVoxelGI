@@ -25,6 +25,11 @@ namespace TSVoxelGIprototipe
         private const int MaxRaysPerProbe = 64;
         private const int PassComposite = 3;
         private const int PassCapturePreAo = 5;
+        private const int PassPreDirect = 6;
+        private static readonly int IdSurfaceLight = Shader.PropertyToID("_TSVGI_SurfaceLight");
+        private static readonly int IdPreDirect = Shader.PropertyToID("_TSVGI_PreDirect");
+        private static readonly int IdPreDirectSource = Shader.PropertyToID("_TSVGI_PreDirectSource");
+        private readonly CommandBuffer _beforeLighting = new CommandBuffer { name = "TSVoxelGI Reflections Baseline" };
 
         // Constant 3.7mm offset keeps axis-aligned TaleSpire tile planes off integer floor() voxel seams
         // while keeping all scroll deltas exact multiples of 4 voxels (2.0m).
@@ -146,6 +151,8 @@ namespace TSVoxelGIprototipe
         private RenderTexture _irrAtlas;
         private RenderTexture _distAtlas;
         private RenderTexture _gbufferAmbientRt;
+        private RenderTexture _preDirectRt;
+        private int _preDirectFailedWidth, _preDirectFailedHeight;
         private ComputeBuffer _probeStates;
         private ComputeBuffer _rayResults;
         private ComputeBuffer _activeProbeIndicesBuffer;
@@ -221,7 +228,7 @@ namespace TSVoxelGIprototipe
                 var voxelCs = _bundle.LoadAsset<ComputeShader>("Assets/TSVoxelGIVoxel.compute");
                 var ddgiCs = _bundle.LoadAsset<ComputeShader>("Assets/TSVoxelGIDDGI.compute");
 
-                if (shader == null || !shader.isSupported || shader.passCount < 6)
+                if (shader == null || !shader.isSupported || shader.passCount < 7)
                     throw new InvalidDataException("TSVoxelGI.shader is missing or unsupported on this GPU.");
                 if (voxelCs == null || ddgiCs == null)
                     throw new InvalidDataException("Compute shaders missing in bundle.");
@@ -409,6 +416,7 @@ namespace TSVoxelGIprototipe
             _ddgiCs.SetBuffer(_kRayTrace, IdCoarseGrid, _voxelizer.CoarseGrid);
             _ddgiCs.SetBuffer(_kRayTrace, IdVoxelAlbedo, _voxelizer.VoxelAlbedo);
             _ddgiCs.SetBuffer(_kRayTrace, IdSurfacePlanes, _voxelizer.SurfacePlanes);
+            _ddgiCs.SetBuffer(_kRayTrace, IdSurfaceLight, _voxelizer.SurfaceLight);
             _ddgiCs.SetBuffer(_kRayTrace, IdLights, _lights.LightBuffer);
             _ddgiCs.SetBuffer(_kRayTrace, IdLightClusterCounts, _lights.ClusterCountsBuffer);
             _ddgiCs.SetBuffer(_kRayTrace, IdLightClusterIndices, _lights.ClusterIndicesBuffer);
@@ -839,6 +847,7 @@ namespace TSVoxelGIprototipe
                 _cmdDirty = true;
                 _voxelizer?.ForceRevoxelize();
                 _preLightCmd.Clear();
+                _beforeLighting.Clear();
                 _compositeCmd.Clear();
                 if ((!_irrAtlas.IsCreated() && !_irrAtlas.Create()) ||
                     (!_distAtlas.IsCreated() && !_distAtlas.Create()))
@@ -856,6 +865,7 @@ namespace TSVoxelGIprototipe
             if (_voxelizer == null || !_voxelizer.HasValidVoxels)
             {
                 _preLightCmd.Clear();
+                _beforeLighting.Clear();
                 _compositeCmd.Clear();
                 _cmdDirty = true;
                 return;
@@ -985,7 +995,7 @@ namespace TSVoxelGIprototipe
             _ddgiCs.SetVector(IdRayRotRow2, rotMat.GetRow(2));
             _ddgiCs.SetInts(IdBatchParams, _batchInts);
             _ddgiCs.SetVector(IdBlendParams, new Vector4(
-                0f,
+                state.GBufferAlbedoFeedback && _preDirectRt != null && _preDirectRt.IsCreated() ? 1f : 0f,
                 state.NormalBias,
                 state.ViewBias,
                 state.ProbeRelocation ? 1f : 0f));
@@ -1049,9 +1059,11 @@ namespace TSVoxelGIprototipe
 
             DebugViewMode effectiveView = state.HoldBefore ? DebugViewMode.Before : state.DebugView;
             bool hasExactAmbient = hdrAmbient && _gbufferAmbientRt != null;
-            _material.SetVector(IdDebugParams, new Vector4((float)(int)effectiveView, hasExactAmbient ? 1f : 0f, 0f, 0f));
-
             bool feedback = state.GBufferAlbedoFeedback;
+            bool capture = EnsureLightBaseline(w, h, feedback && hasExactAmbient);
+            _material.SetVector(IdDebugParams, new Vector4((int)effectiveView, hasExactAmbient ? 1f : 0f,
+                capture ? 1f : 0f, 0f));
+
             if (feedback)
                 _voxelizer.UpdateFeedbackUniforms(w, h);
 
@@ -1064,6 +1076,7 @@ namespace TSVoxelGIprototipe
                 _material.SetTexture(IdGBufferAmbientCopy, _gbufferAmbientRt);
 
             _preLightCmd.Clear();
+            _beforeLighting.Clear();
             if (hasExactAmbient)
             {
                 _preLightCmd.Blit(BuiltinRenderTextureType.CameraTarget, _gbufferAmbientRt);
@@ -1072,6 +1085,15 @@ namespace TSVoxelGIprototipe
                 _preLightCmd.SetRenderTarget(BuiltinRenderTextureType.CameraTarget);
             }
 
+            if (capture)
+            {
+                // Baseline already contains reflection probes and emission. Read a
+                // single jittered pixel per 4x4 block, with no full-size copy.
+                _beforeLighting.SetGlobalTexture(IdPreDirectSource, BuiltinRenderTextureType.CameraTarget);
+                _beforeLighting.SetRenderTarget(_preDirectRt);
+                _beforeLighting.DrawProcedural(Matrix4x4.identity, _material, PassPreDirect, MeshTopology.Triangles, 6, 1);
+                _beforeLighting.SetRenderTarget(BuiltinRenderTextureType.CameraTarget);
+            }
             _compositeCmd.Clear();
             _compositeCmd.GetTemporaryRT(IdSceneCopy, w, h, 0, FilterMode.Point, fmt);
             _compositeCmd.Blit(BuiltinRenderTextureType.CameraTarget, IdSceneCopy);
@@ -1089,6 +1111,53 @@ namespace TSVoxelGIprototipe
             _cmdLastFeedback = feedback;
             _cmdLastHdr = hasExactAmbient;
             _cmdDirty = false;
+        }
+
+        // Must survive the boundary between BeforeLighting and AfterFinalPass.
+        // A temporary target owned by the first command buffer may be released.
+        private bool EnsureLightBaseline(int screenW, int screenH, bool enable)
+        {
+            int w = (screenW + 3) / 4, h = (screenH + 3) / 4;
+            if (_preDirectRt != null)
+            {
+                if (enable && _preDirectRt.width == w && _preDirectRt.height == h && _preDirectRt.IsCreated())
+                    return true;
+                ReleaseLightBaseline();
+            }
+            if (!enable || (_preDirectFailedWidth == w && _preDirectFailedHeight == h)) return false;
+            _preDirectFailedWidth = _preDirectFailedHeight = 0;
+            try
+            {
+                _preDirectRt = new RenderTexture(w, h, 0, RenderTextureFormat.ARGBHalf, RenderTextureReadWrite.Linear)
+                {
+                    name = "TSVoxelGI_PreDirect",
+                    filterMode = FilterMode.Point,
+                    wrapMode = TextureWrapMode.Clamp,
+                    hideFlags = HideFlags.HideAndDontSave
+                };
+                if (!_preDirectRt.Create() || !_preDirectRt.IsCreated())
+                    throw new InvalidOperationException("Cannot allocate pre-light capture");
+                _material.SetTexture(IdPreDirect, _preDirectRt);
+                _cmdDirty = true;
+                return true;
+            }
+            catch (Exception ex)
+            {
+                ReleaseLightBaseline();
+                _preDirectFailedWidth = w;
+                _preDirectFailedHeight = h;
+                _log?.LogWarning($"Screen Cache will update albedo only. {ex.Message}");
+                return false;
+            }
+        }
+
+        private void ReleaseLightBaseline()
+        {
+            if (_preDirectRt == null) return;
+            if (_material != null) _material.SetTexture(IdPreDirect, null);
+            ReleaseAtlas(_preDirectRt);
+            _preDirectRt = null;
+            _cmdDirty = true;
         }
 
         private bool EnsureGBufferAmbientRt(int w, int h, RenderTextureFormat fmt)
@@ -1131,6 +1200,7 @@ namespace TSVoxelGIprototipe
 
         private void ReleaseGBufferAmbientRt()
         {
+            ReleaseLightBaseline();
             if (_gbufferAmbientRt != null)
             {
                 if (_material != null)
@@ -1167,6 +1237,7 @@ namespace TSVoxelGIprototipe
                 _cmdDirty = true;
                 _attachedCam.depthTextureMode |= DepthTextureMode.Depth;
                 _attachedCam.AddCommandBuffer(CameraEvent.BeforeReflections, _preLightCmd);
+                _attachedCam.AddCommandBuffer(CameraEvent.BeforeLighting, _beforeLighting);
                 _attachedCam.AddCommandBuffer(CameraEvent.AfterFinalPass, _compositeCmd);
             }
         }
@@ -1178,11 +1249,14 @@ namespace TSVoxelGIprototipe
             {
                 try { _attachedCam.RemoveCommandBuffer(CameraEvent.BeforeReflections, _preLightCmd); }
                 catch { /* camera destroyed during scene unload */ }
+                try { _attachedCam.RemoveCommandBuffer(CameraEvent.BeforeLighting, _beforeLighting); }
+                catch { /* camera destroyed during scene unload */ }
                 try { _attachedCam.RemoveCommandBuffer(CameraEvent.AfterFinalPass, _compositeCmd); }
                 catch { /* camera destroyed during scene unload */ }
             }
             _attachedCam = null;
             _preLightCmd.Clear();
+            _beforeLighting.Clear();
             _compositeCmd.Clear();
             ReleaseGBufferAmbientRt();
             _cmdDirty = true;
@@ -1197,6 +1271,7 @@ namespace TSVoxelGIprototipe
             Camera.onPreRender -= OnCameraPreRender;
             DetachCamera();
             _preLightCmd.Release();
+            _beforeLighting.Release();
             _compositeCmd.Release();
             ReleaseGBufferAmbientRt();
 

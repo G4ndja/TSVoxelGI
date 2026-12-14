@@ -14,7 +14,7 @@ public class VoxelRegression
     readonly List<ComputeBuffer> bufs = new List<ComputeBuffer>();
     readonly List<Object> toDestroy = new List<Object>();
     uint[] bits = new uint[V / 32], coarse = new uint[V / 64];
-    ComputeBuffer occ, low, states, planes, alb, candidates;
+    ComputeBuffer occ, low, states, planes, alb, candidates, surfaceLight;
     RenderTexture irr, dist, target;
     Material mat; ComputeShader dd; AssetBundle bundle;
     struct BatchEntry
@@ -107,7 +107,7 @@ public class VoxelRegression
         var M = Matrix4x4.zero;
         M.SetColumn(3, new Vector4(pos.x, pos.y, pos.z, 1));
         mat.SetMatrix(T + "InvViewProj", M);
-        mat.SetVector(T + "DebugParams", new Vector4(debug, 1, 0, 0));
+        mat.SetVector(T + "DebugParams", new Vector4(debug, 1, 1, 0));
         mat.SetVector(T + "CompositeParams", new Vector4(1, 1, normal, view));
         var cmd = new CommandBuffer();
         cmd.SetRenderTarget(target);
@@ -115,7 +115,10 @@ public class VoxelRegression
         cmd.SetGlobalVector("_ProjectionParams", new Vector4(1, .1f, 100, .01f));
         cmd.SetGlobalVector("_WorldSpaceCameraPos", new Vector4(0, 10, -2, 1));
         if (pass == 4)
+        {
             cmd.SetRandomWriteTarget(1, candidates, false);
+            cmd.SetRandomWriteTarget(2, surfaceLight, false);
+        }
         cmd.DrawProcedural(Matrix4x4.identity, mat, pass, MeshTopology.Triangles, 6, 1);
         cmd.ClearRandomWriteTargets();
         Graphics.ExecuteCommandBuffer(cmd);
@@ -146,16 +149,18 @@ public class VoxelRegression
         mat = new Material(bundle.LoadAsset<Shader>("Assets/TSVoxelGI.shader"));
         toDestroy.Add(mat);
         dd = bundle.LoadAsset<ComputeShader>("Assets/TSVoxelGIDDGI.compute");
-        Check(mat.passCount == 6 && mat.shader.isSupported, "Unsupported composite shader");
+        Check(mat.passCount == 7 && mat.shader.isSupported, "Unsupported composite shader");
         occ = Buf(bits.Length);
         low = Buf(coarse.Length);
         states = Buf(P, 16);
         planes = Buf(V);
         alb = Buf(V);
         candidates = Buf(V);
+        surfaceLight = Buf(V);
         var zero = new uint[V];
         planes.SetData(zero);
         candidates.SetData(zero);
+        surfaceLight.SetData(zero);
         alb.SetData(zero);
         Age(12);
         Layout();
@@ -308,6 +313,7 @@ public class VoxelRegression
         Bind("CoarseGrid", low);
         Bind("VoxelAlbedo", alb);
         Bind("SurfacePlanes", planes);
+        Bind("SurfaceLight", surfaceLight);
         Bind("RayResultsRW", rays);
         Bind("Lights", nl);
         Bind("LightClusterCounts", counts);
@@ -342,6 +348,9 @@ public class VoxelRegression
         int resolve = voxel.FindKernel("CSResolveAlbedo");
         voxel.SetBuffer(resolve, T + "VoxelAlbedoRW", alb);
         voxel.SetBuffer(resolve, T + "FeedbackCandidates", candidates);
+        voxel.SetBuffer(resolve, T + "SurfaceLightRW", surfaceLight);
+        dd.SetVector(T + "BlendParams", new Vector4(1, .55f, .05f, 1));
+        mat.SetVector(T + "FeedbackParams", new Vector4(0, 0, 4, 4));
         uint previous = 0;
         foreach (bool flip in new[] { false, true })
         {
@@ -349,6 +358,7 @@ public class VoxelRegression
             foreach (float input in flip ? new[] { 3f, .1f } : new[] { .1f, 3f })
             {
                 Tex(T + "SceneCopy", new Color(input, input, input, 1));
+                Tex(T + "PreDirect", new Color(input, input, input, 1));
                 Tex("_CameraGBufferTexture0", input > 1 ? Color.green : Color.red);
                 Sample(mid, 4);
             }
@@ -363,6 +373,51 @@ public class VoxelRegression
             Log($"feedback albedo={previous:X8} bounceL={l.x:G6} bounceR={r.x:G6} hit={l.w:G6}");
             Check(l.x == 0 && r.x == 0 && Mathf.Abs(l.w - .75f) < .001f && Mathf.Abs(r.w - .75f) < .001f, "Screen light leak");
         }
+        // Equal scene and pre-light values must cancel even on the very face
+        // being traced. An actual increase may contribute only on that face.
+        Tex("_CameraGBufferTexture2", new Color(1, .5f, .5f, 1));
+        Tex("_CameraGBufferTexture0", new Color(.6f, .5f, .35f, 1));
+        Tex(T + "PreDirectSource", new Color(3, 3, 3, 1));
+        Check(Mathf.Abs(Sample(mid, 6) - 3f) < .001f, "Pre-direct capture");
+        var stage = RT(1, 1);
+        void Observe(Color pre, Color after, float gloss, Color baked)
+        {
+            surfaceLight.SetData(new uint[] { 0 }, 0, flat, 1);
+            Tex(T + "PreDirectSource", pre);
+            Sample(mid, 6);
+            Graphics.CopyTexture(target, stage);
+            mat.SetTexture(T + "PreDirect", stage);
+            Tex(T + "SceneCopy", after);
+            Tex(T + "GBufferAmbientCopy", baked);
+            Tex("_CameraGBufferTexture1", new Color(.04f, .04f, .04f, gloss));
+            Sample(mid, 4);
+            voxel.Dispatch(resolve, V / 256, 1, 1);
+        }
+        Color room = new Color(.12f, .12f, .12f, 1);
+        Color gleam = new Color(3, 3, 3, 1);
+        Observe(gleam, gleam, .1f, room);
+        Check(Probe(-1).x == 0 && Probe(1).x == 0, "Static reflection leaked");
+        Observe(room, gleam, .95f, room);
+        Check(Probe(-1).x == 0 && Probe(1).x == 0, "Glossy highlight leaked");
+        Observe(room, room, .2f, new Color(1.4f, .6f, .1f, 1));
+        Check(Probe(-1).x > .5f && Probe(1).x == 0, "Pre-reflection emitter");
+        Observe(room, new Color(.92f, .42f, .15f, 1), .1f, room);
+        uint measured = ReadU(surfaceLight);
+        var warm = Probe(-1);
+        var back = Probe(1);
+        Log($"direct front=({warm.x:G4}, {warm.y:G4}, {warm.z:G4}) back={back.x:G4}");
+        Check(warm.x > .5f && warm.y > .1f && warm.z < .1f && back.x == 0, "Directional diffuse feedback");
+        dd.SetVector(T + "BlendParams", new Vector4(0, .55f, .05f, 1));
+        Check(Probe(-1).x == 0, "Screen cache switch");
+        dd.SetVector(T + "SunDirIntensity", new Vector4(1, 0, 0, 0));
+        dd.SetVector(T + "SunColor", Vector4.one);
+        dd.SetVector(T + "BlendParams", new Vector4(1, .55f, .05f, 1));
+        Check(Probe(-1).x < .0001f, "Muted sun routed to lamp bounce");
+        dd.SetVector(T + "SunColor", Vector4.zero);
+        dd.SetVector(T + "BlendParams", new Vector4(1, .55f, .05f, 1));
+        for (int i = 0; i < 10; ++i) voxel.Dispatch(resolve, V / 256, 1, 1);
+        Check(Probe(-1).x == 0 && ReadU(surfaceLight) == 0, "Stale offscreen illumination");
+
         alb.SetData(new uint[] { 0x01808080 }, 0, flat, 1);
         dd.SetVector(T + "SunColor", Vector4.one);
         dd.SetVector(T + "SunDirIntensity", new Vector4(1, 0, 0, 1));
@@ -442,6 +497,7 @@ public class VoxelRegression
         voxel.SetBuffer(clear, T + "VoxelAlbedoRW", alb);
         voxel.SetBuffer(clear, T + "SurfacePlanesRW", planes);
         voxel.SetBuffer(clear, T + "FeedbackCandidates", candidates);
+        voxel.SetBuffer(clear, T + "SurfaceLightRW", surfaceLight);
         voxel.SetInt(T + "ClearSurfaceCache", 1);
         voxel.Dispatch(clear, V / 256, 1, 1);
         int compare = voxel.FindKernel("CSBuildCoarseGrid");
@@ -550,7 +606,7 @@ public class VoxelRegression
             M.m13 = height;
             M.m33 = 1;
             mat.SetMatrix(T + "InvViewProj", M);
-            mat.SetVector(T + "DebugParams", new Vector4(debug, 1, 0, 0));
+            mat.SetVector(T + "DebugParams", new Vector4(debug, 1, 1, 0));
             mat.SetVector(T + "CompositeParams", new Vector4(1, .85f, .55f, .05f));
             var cmd = new CommandBuffer();
             cmd.SetRenderTarget(ground);
@@ -654,5 +710,92 @@ public class VoxelRegression
         foreach (Color pixel in closed) brightest = Mathf.Max(brightest, pixel.b);
         Log($"control closed room max={brightest:G5}");
         Check(brightest < .005f, "Sky leaking into sealed room");
+
+        // Continue in that sealed room. Extend the measurement from the
+        // visible +X wall to a whole panel and trace all the way to the floor.
+        var panel = new uint[V];
+        for (int y = 16; y < 20; y++)
+        for (int z = 23; z < 42; z++)
+            panel[22 + X * (z + Z * y)] = measured;
+        surfaceLight.SetData(panel);
+        dd.SetVector(T + "BlendParams", new Vector4(1, .55f, .05f, 1));
+        Warm(1f);
+        var indirect = Area(0, 1);
+        var composed = Area(0, 0);
+        Color avgLight = Color.clear, avgFinal = Color.clear;
+        for (int i = 0; i < closed.Length; i++)
+        {
+            avgLight += indirect[i];
+            avgFinal += composed[i];
+        }
+        avgLight /= closed.Length;
+        avgFinal /= closed.Length;
+        Log($"wall in sealed room GI={avgLight} final={avgFinal}");
+        Check(avgLight.r > .01f && avgLight.r > avgLight.b * 4f, "Missing warm wall bounce");
+        Check(avgFinal.r > avgFinal.b + .005f, "Lost color in Final");
+        surfaceLight.SetData(zero);
+        dd.SetVector(T + "BlendParams", new Vector4(0, .55f, .05f, 1));
+        dd.SetInts(T + "BatchParams", 0, count, 48, 1);
+        nl.SetData(new[] { new Vector4(-2f, 1f, 0, 6), new Vector4(5, 1, .2f, 1), point });
+        Warm(1f);
+        var torchOnly = Area(0, 1);
+        Color avgTorch = Color.clear;
+        foreach (var c in torchOnly) avgTorch += c;
+        avgTorch /= closed.Length;
+        Log($"wall lamp only GI={avgTorch}");
+        Check(avgTorch.r > .02f && avgTorch.r > 2f * avgTorch.b, "Lost analytical torch bounce");
+
+        CameraBaseline();
+    }
+
+    void CameraBaseline()
+    {
+        // Exercise real CameraEvent ordering and the lifetime of the HDR baseline
+        // across command buffers. No material-local texture overrides.
+        var go = new GameObject("DDGI camera test");
+        var camera = go.AddComponent<Camera>();
+        camera.enabled = false;
+        camera.renderingPath = RenderingPath.DeferredShading;
+        camera.allowMSAA = false;
+        camera.allowHDR = true;
+        camera.cullingMask = 0;
+        camera.clearFlags = CameraClearFlags.SolidColor;
+        camera.targetTexture = RT(64, 64, RenderTextureFormat.ARGBHalf);
+        var copy = RT(16, 16, RenderTextureFormat.ARGBHalf);
+        var capture = new Material(mat.shader);
+        toDestroy.Add(capture);
+        capture.SetVector(T + "FeedbackParams", new Vector4(0, 0, 64, 64));
+        var before = new CommandBuffer();
+        var after = new CommandBuffer();
+        var preDirect = RT(16, 16, RenderTextureFormat.ARGBHalf);
+        try
+        {
+            before.SetRenderTarget(BuiltinRenderTextureType.CameraTarget);
+            before.ClearRenderTarget(false, true, new Color(1.25f, .75f, .0625f, 1));
+            before.SetGlobalTexture(Shader.PropertyToID(T + "PreDirectSource"), BuiltinRenderTextureType.CameraTarget);
+            before.SetRenderTarget(preDirect);
+            before.DrawProcedural(Matrix4x4.identity, capture, 6, MeshTopology.Triangles, 6, 1);
+            before.SetRenderTarget(BuiltinRenderTextureType.CameraTarget);
+            after.SetRenderTarget(BuiltinRenderTextureType.CameraTarget);
+            after.ClearRenderTarget(false, true, Color.black);
+            after.Blit(preDirect, copy);
+            camera.AddCommandBuffer(CameraEvent.BeforeLighting, before);
+            camera.AddCommandBuffer(CameraEvent.AfterFinalPass, after);
+            camera.Render();
+            var req = AsyncGPUReadback.Request(copy, 0, TextureFormat.RGBAFloat);
+            req.WaitForCompletion();
+            Check(!req.hasError, "Camera baseline readback");
+            var rgb = req.GetData<Color>()[0];
+            Log($"control camera path={camera.actualRenderingPath} before lighting={rgb}");
+            Check(Mathf.Abs(rgb.r - 1.25f) < .01f && Mathf.Abs(rgb.g - .75f) < .01f, "Camera lost reflections baseline");
+        }
+        finally
+        {
+            camera.RemoveAllCommandBuffers();
+            camera.targetTexture = null;
+            before.Release();
+            after.Release();
+            Object.DestroyImmediate(go);
+        }
     }
 }

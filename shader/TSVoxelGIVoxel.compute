@@ -23,6 +23,7 @@ int _TSVGI_ClearSurfaceCache;
 int _TSVGI_PruneEmptyCache;
 int4 _TSVGI_ReprojectShift; // xyz = integer voxel delta (newGridOrigin - oldGridOrigin) / voxelSize
 RWStructuredBuffer<uint> _TSVGI_FeedbackCandidates;
+RWStructuredBuffer<uint> _TSVGI_SurfaceLightRW;
 
 [numthreads(256, 1, 1)]
 void CSClearVoxels(uint3 id : SV_DispatchThreadID)
@@ -40,6 +41,7 @@ void CSClearVoxels(uint3 id : SV_DispatchThreadID)
         if (_TSVGI_ClearSurfaceCache != 0) _TSVGI_VoxelAlbedoRW[idx] = 0u;
         _TSVGI_SurfacePlanesRW[idx] = 0u;
         _TSVGI_FeedbackCandidates[idx] = 0u;
+        _TSVGI_SurfaceLightRW[idx] = 0u;
     }
 }
 
@@ -72,6 +74,13 @@ void CSResolveAlbedo(uint3 id : SV_DispatchThreadID)
 {
     uint i = id.x;
     if (i >= TSVGI_VOXEL_COUNT) return;
+    uint lamp = _TSVGI_SurfaceLightRW[i];
+    if (lamp != 0u)
+    {
+        // Age even if the surface is off-screen. No wrap or reappearance.
+        uint ttl = (lamp & 0x80000000u) != 0u ? 9u : (lamp >> 24u) - 1u;
+        _TSVGI_SurfaceLightRW[i] = ttl > 0u ? ((lamp & 0x00ffffffu) | (ttl << 24u)) : 0u;
+    }
     uint best = _TSVGI_FeedbackCandidates[i];
     if (best == 0u) return;
     // One thread owns each history entry. The previous raster pass reduced
