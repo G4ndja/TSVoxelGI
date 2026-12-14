@@ -81,32 +81,6 @@ float3 UnpackAlbedo(uint packed)
     return enc * enc;
 }
 
-uint PackDirectRadiance(float3 linearRad, uint tickStamp)
-{
-    float3 enc = sqrt(saturate(max(linearRad, 0.0) * (1.0 / 12.0)));
-    uint r = (uint)round(enc.r * 255.0);
-    uint g = (uint)round(enc.g * 255.0);
-    uint b = (uint)round(enc.b * 255.0);
-    uint a = clamp(tickStamp, 1u, 255u);
-    return (a << 24) | (b << 16) | (g << 8) | r;
-}
-
-bool UnpackDirectRadiance(uint packed, out float3 linearRad, out uint tickStamp)
-{
-    tickStamp = (packed >> 24) & 255u;
-    if (tickStamp == 0u)
-    {
-        linearRad = float3(0.0, 0.0, 0.0);
-        return false;
-    }
-    float3 enc = float3(
-        (float)(packed & 255u),
-        (float)((packed >> 8) & 255u),
-        (float)((packed >> 16) & 255u)) * (1.0 / 255.0);
-    linearRad = (enc * enc) * 12.0;
-    return true;
-}
-
 // -----------------------------------------------------------------------------
 // Octahedral mapping (Cigolle et al. 2014 / Majercik et al. 2019)
 // -----------------------------------------------------------------------------
@@ -130,6 +104,67 @@ float3 OctDecode(float2 p)
     if (v.z < 0.0)
         v.xy = (1.0 - abs(v.yx)) * SignNotZero(v.xy);
     return normalize(v);
+}
+
+// Each cell retains one representative geometric plane from rasterization.
+// 2x10 octahedral normal bits, 11 distance bits and a validity bit. The
+// normal points away from the cell centre. InterlockedMax chooses the
+// closest plane consistently, even when the three projections overlap.
+uint PackSurfacePlane(float3 posInCell, float3 geometricNormal)
+{
+    float len2 = dot(geometricNormal, geometricNormal);
+    if (len2 <= 1e-14) return 0;
+    float3 n = geometricNormal * rsqrt(len2);
+    float d = dot(posInCell - 0.5, n);
+    if (d < 0) n = -n;
+    uint2 oct = (uint2)round(saturate(OctEncode(n) * 0.5 + 0.5) * 1023.0);
+    uint rank = (uint)round((1.0 - saturate(abs(d))) * 2047.0);
+    return 0x80000000u | (rank << 20) | (oct.y << 10) | oct.x;
+}
+
+bool SameSurface(uint packed, float3 posInCell, float3 normal)
+{
+    if (packed == 0) return false;
+    float2 oct = float2(packed & 1023u, (packed >> 10) & 1023u);
+    float3 planeN = OctDecode(oct * (2.0 / 1023.0) - 1.0);
+    float d = 1.0 - float((packed >> 20) & 2047u) / 2047.0;
+    // Only tolerate the quantization error of the stored plane. Do not
+    // infer ownership from the distance to the next cell boundary.
+    return abs(dot(planeN, normal)) > 0.65 &&
+        abs(dot(posInCell - 0.5, planeN) - d) < 0.003;
+}
+
+// Walk every crossed face in ray order. Clamp on the original segment so
+// even grazing hits cannot push a shading point behind its own surface.
+float3 ClipProbeBias(float3 pos, float3 bias, float3 N, float4 grid,
+    StructuredBuffer<uint> occupancy, StructuredBuffer<uint> planes, bool checkOwner)
+{
+    float len = length(bias);
+    if (len < 1e-6) return pos;
+    float3 p = (pos - grid.xyz) / grid.w;
+    float3 v = bias / grid.w;
+    int3 cell = int3(floor(p));
+    if (all(cell == int3(floor(p + v)))) return pos + bias;
+    int3 dir = int3(sign(v));
+    float3 dt = rcp(max(abs(v), 1e-9));
+    float3 tMax = lerp(frac(p), 1.0 - frac(p), step(0.0, v)) * dt;
+    // At most ceil(sqrt(3) * 1.7 / 0.5) + 3 faces with the UI limits.
+    [loop]
+    for (int i = 0; i < 10; ++i)
+    {
+        float t = min(tMax.x, min(tMax.y, tMax.z));
+        if (t > 1.0) break;
+        int3 crossed = int3(step(tMax, t.xxx + 1e-6));
+        cell += dir * crossed;
+        tMax += dt * float3(crossed);
+        if (!IsCellInBounds(cell)) break;
+        uint f = VoxelFlatIndex(cell);
+        if ((occupancy[f >> 5] & (1u << (f & 31u))) == 0u) continue;
+        if (checkOwner && dot(N, bias) > 0.0 && SameSurface(planes[f], p - float3(cell), N))
+            continue;
+        return pos + bias * saturate(t - 0.001 / len);
+    }
+    return pos + bias;
 }
 
 float2 InteriorTexelToOct(uint2 localCoord, uint innerSize)
@@ -170,11 +205,8 @@ float3 SphericalFibonacci(uint i, uint n)
 // -----------------------------------------------------------------------------
 int3 ToroidalMod(int3 coord, int3 dims)
 {
-    int3 m = coord % dims;
-    return int3(
-        m.x < 0 ? m.x + dims.x : m.x,
-        m.y < 0 ? m.y + dims.y : m.y,
-        m.z < 0 ? m.z + dims.z : m.z);
+    // The input is the sum or difference of two coordinates in [0, dim).
+    return coord + int3(coord < 0) * dims - int3(coord >= dims) * dims;
 }
 
 uint StorageCoordToProbeIndex(int3 sc, int3 probeCounts)
@@ -203,7 +235,7 @@ uint2 ProbeIndexToAtlasTile(uint probeIdx, uint probesPerRow)
 float2 ProbeIrradianceUV(uint probeIdx, float3 dir, uint probesPerRow, float2 irrInvSize)
 {
     uint2 tile = ProbeIndexToAtlasTile(probeIdx, probesPerRow);
-    float2 oct = OctEncode(normalize(dir));
+    float2 oct = OctEncode(dir / max(length(dir), 1e-6));
     float2 texel = float2(tile * TSVGI_IRR_TILE) + 1.0 + (oct * 0.5 + 0.5) * float(TSVGI_IRR_INNER);
     return texel * irrInvSize;
 }
@@ -211,7 +243,7 @@ float2 ProbeIrradianceUV(uint probeIdx, float3 dir, uint probesPerRow, float2 ir
 float2 ProbeDistanceUV(uint probeIdx, float3 dir, uint probesPerRow, float2 distInvSize)
 {
     uint2 tile = ProbeIndexToAtlasTile(probeIdx, probesPerRow);
-    float2 oct = OctEncode(normalize(dir));
+    float2 oct = OctEncode(dir / max(length(dir), 1e-6));
     float2 texel = float2(tile * TSVGI_DIST_TILE) + 1.0 + (oct * 0.5 + 0.5) * float(TSVGI_DIST_INNER);
     return texel * distInvSize;
 }
@@ -266,13 +298,8 @@ float3 DDGISampleIrradianceBiased(
         float trilinearWeight = max(0.001, tri.x * tri.y * tri.z);
 
         float4 pState = probeStates[probeIdx];
-        // Traced probes are either active (>= 0.8) or confirmed solid-rock trapped (< 0.0).
-        // Only genuinely untraced freshly-scrolled probes in [0.0, 0.8) fade back to vanilla ambient.
-        if (pState.w >= 0.8 || pState.w < 0.0)
-            readySum += trilinearWeight;
-
-        if (pState.w < 0.8)
-            continue;
+        if (pState.w < 0.8) continue;
+        readySum += trilinearWeight;
 
         float3 probePos = probeOrigin + float3(gridCoord) * probeSpacing + pState.xyz;
 
@@ -312,42 +339,15 @@ float3 DDGISampleIrradianceBiased(
         sumWeight += weight;
     }
 
-    validConfidence = saturate(readySum * 2.0);
+    // Only replace ambient when a real, visible probe contributed. A
+    // measured zero radiance remains black; missing data keeps vanilla.
+    validConfidence = saturate(readySum * 2.0) * smoothstep(1e-6, 0.0035, sumWeight);
     if (sumWeight <= 1e-6)
         return float3(0.0, 0.0, 0.0);
 
     float3 result = sumIrr * rcp(sumWeight);
     result *= result;
-    return result * smoothstep(0.0, 0.0035, sumWeight);
-}
-
-float3 DDGISampleIrradiance(
-    float3 worldPos,
-    float3 N,
-    float3 V,
-    float3 probeOrigin,
-    float3 probeSpacing,
-    int3 scrollOffset,
-    int3 probeCounts,
-    uint probesPerRow,
-    float4 atlasInvSize,
-    float normalBias,
-    float viewBias,
-    Texture2D<float4> irrAtlas,
-    Texture2D<float2> distAtlas,
-    SamplerState linearClamp,
-    StructuredBuffer<float4> probeStates,
-    out float validConfidence)
-{
-    float effNormalBias = min(normalBias, max(0.56, probeSpacing.x * 0.55));
-    float effViewBias = min(viewBias, probeSpacing.x * 0.35);
-    float3 biasedPos = worldPos + N * effNormalBias + V * effViewBias;
-    return DDGISampleIrradianceBiased(
-        worldPos, biasedPos, N,
-        probeOrigin, probeSpacing, scrollOffset,
-        probeCounts, probesPerRow, atlasInvSize,
-        irrAtlas, distAtlas, linearClamp,
-        probeStates, validConfidence);
+    return result;
 }
 
 #endif

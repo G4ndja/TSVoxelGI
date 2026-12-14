@@ -73,7 +73,11 @@ if ($RebuildShader -or $shaderStale) {
 
     $tmpRoot = [IO.Path]::GetFullPath((Join-Path $Root 'obj'))
     $tmpProj = Join-Path $tmpRoot ("ShaderBuild-" + [Guid]::NewGuid().ToString('N'))
-    New-Item -ItemType Directory -Path (Join-Path $tmpProj 'Assets\Editor') -Force | Out-Null
+    New-Item -ItemType Directory -Path "$tmpProj/Assets/Editor","$tmpProj/Packages","$tmpProj/ProjectSettings" -Force | Out-Null
+    '{"dependencies":{"com.unity.modules.assetbundle":"1.0.0","com.unity.modules.physics":"1.0.0"}}' |
+        Set-Content -LiteralPath "$tmpProj/Packages/manifest.json" -Encoding ASCII
+    'm_EditorVersion: 2021.3.28f1' | Set-Content -LiteralPath "$tmpProj/ProjectSettings/ProjectVersion.txt" -Encoding ASCII
+    Copy-Item -LiteralPath "$Root/tests/VoxelRegression.cs" -Destination "$tmpProj/Assets/Editor"
     Copy-Item (Join-Path $Root 'shader\TSVoxelGICommon.hlsl') (Join-Path $tmpProj 'Assets\TSVoxelGICommon.hlsl')
     Copy-Item (Join-Path $Root 'shader\TSVoxelGIVoxel.compute') (Join-Path $tmpProj 'Assets\TSVoxelGIVoxel.compute')
     Copy-Item (Join-Path $Root 'shader\TSVoxelGIDDGI.compute') (Join-Path $tmpProj 'Assets\TSVoxelGIDDGI.compute')
@@ -85,7 +89,7 @@ if ($RebuildShader -or $shaderStale) {
     $p = Start-Process -FilePath $unityExe -ArgumentList @(
         '-batchmode', '-force-d3d11', '-quit',
         '-projectPath', "`"$tmpProj`"",
-        '-executeMethod', 'BuildVoxelGiShader.Build',
+        '-executeMethod', 'VoxelRegression.BuildAndRun',
         '-logFile', "`"$logFile`""
     ) -WindowStyle Hidden -PassThru
     $p.WaitForExit()
@@ -97,6 +101,11 @@ if ($RebuildShader -or $shaderStale) {
         }
         throw "Unity shader bundle build failed (exit code $($p.ExitCode))."
     }
+    $proof = Select-String -LiteralPath $logFile -Pattern '^REGRESS PASSED'
+    if (!$proof -or (Select-String -LiteralPath $logFile -Pattern 'Shader error|error CS|^Compute shader .*not set' -Quiet)) {
+        throw "Shader or regression test failure. See $logFile"
+    }
+    Write-Host $proof.Line
     Copy-Item -LiteralPath $builtBundle -Destination $BundleOut -Force
     $resolvedProject = (Resolve-Path -LiteralPath $tmpProj).Path
     if ((Split-Path -Parent $resolvedProject) -ne $tmpRoot -or (Split-Path -Leaf $resolvedProject) -notmatch '^ShaderBuild-[a-f0-9]{32}$') {
@@ -145,9 +154,17 @@ if (-not $SkipGale) {
     $GaleProfileDir = Join-Path $env:APPDATA "com.kesomannen.gale\talespire\profiles\$ProfileName"
     $GalePluginsDir = Join-Path $GaleProfileDir 'BepInEx\plugins'
 
+    if (Get-Process -Name TaleSpire -ErrorAction SilentlyContinue) {
+        throw 'TaleSpire is running. Close it before importing the ZIP.'
+    }
     $LegacyDir = Join-Path $GalePluginsDir "LocalDev-$ModName"
     if (Test-Path -LiteralPath $LegacyDir) {
-        Remove-Item -LiteralPath $LegacyDir -Recurse -Force
+        $legacy = Get-Item -LiteralPath $LegacyDir -Force
+        if (!$legacy.PSIsContainer -or $legacy.Parent.FullName -ne (Resolve-Path -LiteralPath $GalePluginsDir).Path -or
+            $legacy.Name -ne 'LocalDev-TSVoxelGIprototipe' -or ($legacy.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "Unexpected legacy directory $LegacyDir"
+        }
+        Remove-Item -LiteralPath $legacy.FullName -Recurse -Force
     }
 
     $galeRunning = $null -ne (Get-Process -Name 'gale' -ErrorAction SilentlyContinue)

@@ -1,0 +1,368 @@
+using System;
+using System.IO;
+using System.Collections.Generic;
+using UnityEditor;
+using UnityEngine;
+using UnityEngine.Rendering;
+using Object = UnityEngine.Object;
+
+public class VoxelRegression
+{
+    const int X = 192, Z = 192, V = X * Z * 64, P = 32 * 32 * 10, W = 1024, H = 640;
+    const string T = "_TSVGI_";
+    readonly List<ComputeBuffer> bufs = new List<ComputeBuffer>();
+    readonly List<Object> toDestroy = new List<Object>();
+    uint[] bits = new uint[V / 32], coarse = new uint[V / 64];
+    ComputeBuffer occ, low, states, planes, alb, candidates;
+    RenderTexture irr, dist, target;
+    Material mat; ComputeShader dd; AssetBundle bundle;
+    static int checks;
+    static void Check(bool ok, string message)
+    {
+        if (!ok)
+            throw new InvalidOperationException(message);
+        ++checks;
+    }
+    static void Log(string msg)
+    {
+        Debug.Log("REGRESS " + msg);
+    }
+    public static void Run()
+    {
+        Log(SystemInfo.graphicsDeviceName + " " + SystemInfo.graphicsDeviceType);
+        checks = 0;
+        var a = new VoxelRegression();
+        try
+        {
+            a.Tests();
+        }
+        finally { foreach (var b in a.bufs) b.Release(); foreach (var ob in a.toDestroy) Object.DestroyImmediate(ob); if (a.bundle) a.bundle.Unload(true); }
+        Log("PASSED " + checks + " checks");
+    }
+    ComputeBuffer Buf(int size, int stride = 4)
+    {
+        var b = new ComputeBuffer(size, stride);
+        bufs.Add(b);
+        return b;
+    }
+    RenderTexture RT(int w, int h, RenderTextureFormat fmt = RenderTextureFormat.ARGBFloat)
+    {
+        var t = new RenderTexture(w, h, 0, fmt, RenderTextureReadWrite.Linear);
+        t.wrapMode = TextureWrapMode.Clamp;
+        t.filterMode = FilterMode.Bilinear;
+        t.Create();
+        toDestroy.Add(t);
+        return t;
+    }
+    void Fill(RenderTexture t, Color c)
+    {
+        var prev = RenderTexture.active;
+        RenderTexture.active = t;
+        GL.Clear(false, true, c);
+        RenderTexture.active = prev;
+    }
+    void Tex(string name, Color c)
+    {
+        var t = RT(4, 4);
+        Fill(t, c);
+        mat.SetTexture(name, t);
+    }
+    void Age(float age)
+    {
+        Vector4[] p = new Vector4[P];
+        for (int i = 0; i < P; i++)
+            p[i].w = age;
+        states.SetData(p);
+    }
+    void SetCell(int x, int y, int z)
+    {
+        int i = x + X * (z + Z * y);
+        bits[i >> 5] |= 1u << (i & 31);
+        coarse[(x >> 2) + 48 * ((z >> 2) + 48 * (y >> 2))] = 1u;
+    }
+    void Layout(params Vector3Int[] cells)
+    {
+        Array.Clear(bits, 0, bits.Length);
+        Array.Clear(coarse, 0, coarse.Length);
+        foreach (var c in cells)
+            SetCell(32 + c.x, 16 + c.y, 32 + c.z);
+        occ.SetData(bits);
+        low.SetData(coarse);
+    }
+    int flat = 32 + X * (32 + Z * 16);
+    float Sample(Vector3 pos, int pass = 3, int debug = 1, float view = 0f, float normal = .55f)
+    {
+        var M = Matrix4x4.zero;
+        M.SetColumn(3, new Vector4(pos.x, pos.y, pos.z, 1));
+        mat.SetMatrix(T + "InvViewProj", M);
+        mat.SetVector(T + "DebugParams", new Vector4(debug, 1, 0, 0));
+        mat.SetVector(T + "CompositeParams", new Vector4(1, 1, normal, view));
+        var cmd = new CommandBuffer();
+        cmd.SetRenderTarget(target);
+        cmd.ClearRenderTarget(false, true, new Color(-99, -99, -99, -99));
+        cmd.SetGlobalVector("_ProjectionParams", new Vector4(1, .1f, 100, .01f));
+        cmd.SetGlobalVector("_WorldSpaceCameraPos", new Vector4(0, 10, -2, 1));
+        if (pass == 4)
+            cmd.SetRandomWriteTarget(1, candidates, false);
+        cmd.DrawProcedural(Matrix4x4.identity, mat, pass, MeshTopology.Triangles, 6, 1);
+        cmd.ClearRandomWriteTargets();
+        Graphics.ExecuteCommandBuffer(cmd);
+        cmd.Release();
+        RenderTexture prev = RenderTexture.active;
+        RenderTexture.active = target;
+        var pixel = new Texture2D(1, 1, TextureFormat.RGBAFloat, false, true);
+        pixel.ReadPixels(new Rect(0, 0, 1, 1), 0, 0);
+        float value = pixel.GetPixel(0, 0).r;
+        Object.DestroyImmediate(pixel);
+        RenderTexture.active = prev;
+        return value;
+    }
+    uint ReadU(ComputeBuffer b)
+    {
+        uint[] a = { 0 };
+        b.GetData(a, 0, flat, 1);
+        return a[0];
+    }
+    public static void BuildAndRun()
+    {
+        BuildVoxelGiShader.Build();
+        Run();
+    }
+    void Tests()
+    {
+        bundle = AssetBundle.LoadFromFile(Path.GetFullPath("Build/tsvoxelgi.bundle"));
+        mat = new Material(bundle.LoadAsset<Shader>("Assets/TSVoxelGI.shader"));
+        toDestroy.Add(mat);
+        dd = bundle.LoadAsset<ComputeShader>("Assets/TSVoxelGIDDGI.compute");
+        Check(mat.passCount == 6 && mat.shader.isSupported, "Unsupported composite shader");
+        occ = Buf(bits.Length);
+        low = Buf(coarse.Length);
+        states = Buf(P, 16);
+        planes = Buf(V);
+        alb = Buf(V);
+        candidates = Buf(V);
+        var zero = new uint[V];
+        planes.SetData(zero);
+        candidates.SetData(zero);
+        alb.SetData(zero);
+        Age(12);
+        Layout();
+        irr = RT(W, H, RenderTextureFormat.ARGBHalf);
+        dist = RT(2 * W, 2 * H, RenderTextureFormat.RGHalf);
+        Fill(irr, new Color(1, 1, 1, 1));
+        Fill(dist, new Color(3, 9, 0, 1));
+        target = RT(1, 1);
+        mat.SetBuffer(T + "ProbeStates", states);
+        mat.SetBuffer(T + "VoxelBits", occ);
+        mat.SetBuffer(T + "VoxelAlbedo", alb);
+        mat.SetBuffer(T + "SurfacePlanes", planes);
+        mat.SetTexture(T + "IrradianceAtlas", irr);
+        mat.SetTexture(T + "DistanceAtlas", dist);
+        Tex("_CameraDepthTexture", new Color(.5f, 0, 0, 1));
+        Tex("_CameraGBufferTexture0", new Color(.5f, .5f, .5f, 1));
+        Tex("_CameraGBufferTexture1", new Color(.1f, .1f, .1f, .2f));
+        Tex("_CameraGBufferTexture2", new Color(.8f, .9f, .5f, 1));
+        Tex(T + "SceneCopy", new Color(.1f, .1f, .1f, 1));
+        Tex(T + "GBufferAmbientCopy", new Color(.1f, .1f, .1f, 1));
+        Vector4 grid = new Vector4(-16, -8, -16, .5f);
+        Vector4 origin = new Vector4(-16, -3, -16, 1);
+        Vector4 sp = new Vector4(1, 1, 1, 2.598f);
+        Vector4 inv = new Vector4(1f / W, 1f / H, .5f / W, .5f / H);
+        mat.SetVector(T + "GridOriginSize", grid);
+        mat.SetVector(T + "ProbeOrigin", origin);
+        mat.SetVector(T + "ProbeSpacing", sp);
+        mat.SetVector(T + "ProbeGridDim", new Vector4(32, 10, 32, P));
+        mat.SetVector(T + "AtlasLayout", new Vector4(128, 80, 0, 0));
+        mat.SetVector(T + "AtlasInvSize", inv);
+        mat.SetVector(T + "ScrollOffset", Vector4.zero);
+        foreach (string c in new[] { "Sky", "Equator", "Ground" })
+            mat.SetVector(T + "Vanilla" + c, new Vector4(.2f, .2f, .2f, 1));
+        mat.SetVector(T + "FeedbackParams", new Vector4(0, 0, 1, 0));
+        var mid = new Vector3(.25f, .25f, .25f);
+        Check(Mathf.Abs(Sample(mid) - 1) < .001f && Mathf.Abs(Sample(mid, 3, 0) - .5f) < .001f, "Constant field");
+        Log($"constant GI={Sample(mid):G6} final={Sample(mid, 3, 0):G6} before={Sample(mid, 3, 3):G6}");
+        foreach (float age in new[] { .25f, -1, 12 })
+        {
+            Age(age);
+            Check(Mathf.Abs(Sample(mid, 3, 0) - (age < 1 ? .1f : .5f)) < .001f, "Ambient fallback");
+            Log($"age={age} GI={Sample(mid):G6} final={Sample(mid, 3, 0):G6}");
+        }
+        Fill(dist, new Color(.1f, .01f, 0, 1));
+        Check(Mathf.Abs(Sample(mid, 3, 0) - .1f) < .001f, "Fully blocked stencil");
+        Log($"blocked valid probes GI={Sample(mid):G6} final={Sample(mid, 3, 0):G6}");
+        Fill(dist, new Color(3, 9, 0, 1));
+        // Lower 4 layers dim, upper 6 bright. Identical probes across X/Z.
+        var dim = RT(W, H, RenderTextureFormat.ARGBHalf);
+        Fill(dim, new Color(.42f, .42f, .42f, 1));
+        Graphics.CopyTexture(dim, 0, 0, 0, 0, W, H * 4 / 10, irr, 0, 0, 0, 0);
+        var a = new Vector3(.169f, .25f, .25f);
+        var b = new Vector3(.171f, .25f, .25f);
+        Log($"2mm open {Sample(a):G7} {Sample(b):G7}");
+        Layout(new Vector3Int(1, 1, 0));
+        Check(Mathf.Abs(Sample(a) - Sample(b)) < .01f, "Corner discontinuity");
+        Log($"2mm at corner {Sample(a):G7} {Sample(b):G7}");
+        Layout(new Vector3Int(1, 0, 0));
+        Check(Sample(new Vector3(.37f, .25f, .25f)) < .55f, "Passed through diagonal blocker");
+        Log($"across obstacle {Sample(new Vector3(.37f, .25f, .25f)):G7}");
+        Layout();
+        Log($"same ray open {Sample(new Vector3(.37f, .25f, .25f)):G7}");
+        Layout(Vector3Int.zero);
+        mat.SetVector(T + "GridOriginSize", new Vector4(-15.9963f, -7.9963f, -15.9963f, .5f));
+        Fill(irr, new Color(.57f, .57f, .57f, 1));
+        Fill(dim, new Color(1, 1, 1, 1));
+        Graphics.CopyTexture(dim, 0, 0, 0, 0, W, H * 4 / 10, irr, 0, 0, 0, 0);
+        // Passes 0,1,2 on a real gently sloped, single-sided 50 cm surface.
+        Layout();
+        var slope = new Mesh();
+        toDestroy.Add(slope);
+        float g = .0037f;
+        Vector3 Plane(float u, float v)
+        {
+            return new Vector3(g + u, g + .02f * (u - .08f), g + v);
+        }
+        slope.vertices = new[] { Plane(0, 0), Plane(0, .5f), Plane(.5f, .5f), Plane(.5f, 0) };
+        slope.triangles = new[] { 0, 1, 2, 0, 2, 3 };
+        slope.RecalculateNormals();
+        var transforms = Buf(1, 64);
+        transforms.SetData(new[] { Matrix4x4.identity });
+        mat.SetBuffer("TS_Zone_MasterTransformBuffer", transforms);
+        mat.SetInt("TS_Zone_AssetMeshRendererOffset", 0);
+        mat.SetVector(T + "MeshAlbedo", new Vector4(.5f, .5f, .5f, 1));
+        var rt = RT(384, 384, RenderTextureFormat.R8);
+        var vc = new CommandBuffer();
+        vc.SetRenderTarget(rt);
+        vc.SetRandomWriteTarget(1, occ, false);
+        vc.SetRandomWriteTarget(2, alb, false);
+        vc.SetRandomWriteTarget(3, planes, false);
+        for (int p = 0; p < 3; p++)
+        {
+            vc.SetViewport(new Rect(0, 0, 384, p == 2 ? 384 : 128));
+            vc.DrawMesh(slope, Matrix4x4.identity, mat, 0, p);
+        }
+        vc.ClearRandomWriteTargets();
+        Graphics.ExecuteCommandBuffer(vc);
+        vc.Release();
+        var data = new uint[bits.Length];
+        occ.GetData(data);
+        uint Occupied(int n)
+        {
+            return (data[n >> 5] >> (n & 31)) & 1;
+        }
+        Vector3 norm = slope.normals[0];
+        Tex("_CameraGBufferTexture2", new Color(.5f + .5f * norm.x, .5f + .5f * norm.y, .5f, 1));
+        Check(Occupied(flat) == 1 && Occupied(flat - X * Z) == 0 && ReadU(planes) != 0, "Expected a hollow cell with a geometric plane");
+        Log($"slope real voxel above={Occupied(flat)} below={Occupied(flat - X * Z)} normal={norm.x:F4},{norm.y:F4}");
+        var pL = Plane(.079f, .25f);
+        var pR = Plane(.081f, .25f);
+        float left = Sample(pL, 3, 1, .05714286f), right = Sample(pR, 3, 1, .05714286f);
+        Check(Mathf.Abs(left - right) < .002f && left < .2f && left > .1f, "Hollow tile regression");
+        Log($"slope real original bias {Sample(pL, 3, 1, .05f):G7} {Sample(pR, 3, 1, .05f):G7}");
+        Log($"slope real config bias {Sample(pL, 3, 1, .05714286f):G7} {Sample(pR, 3, 1, .05714286f):G7}");
+        Log($"slope reduced bias {Sample(pL, 3, 1, .05f, .40f):G7} {Sample(pR, 3, 1, .05f, .40f):G7}");
+        Layout();
+        Log($"slope control no occupancy {Sample(pL, 3, 1, .05f):G7} {Sample(pR, 3, 1, .05f):G7}");
+        Layout(Vector3Int.zero);
+        Tex("_CameraGBufferTexture2", new Color(.5f, 0, .5f, 1));
+        var near = new Vector3(.25f, .1037f, .25f);
+        var veryNear = new Vector3(.25f, .0137f, .25f);
+        Layout();
+        Log($"down open 10cm={Sample(near):G7} 1cm={Sample(veryNear):G7}");
+        // Horizontal floor face 2 mm below a different object.
+        planes.SetData(new uint[] { 0x80000000u | (1024u << 20) | (1023u << 10) | 512u }, 0, flat - X * Z, 1);
+        Layout(new Vector3Int(0, -1, 0));
+        Log($"down blocked 10cm={Sample(near):G7} 1cm={Sample(veryNear):G7}");
+        var tangent = new Vector3(.25f, .0057f, .25f);
+        Check(Sample(tangent) < .9995f && Sample(veryNear) < .9995f && Sample(near) < .9995f, "Contact leaked through floor");
+        Log($"down blocked 2mm={Sample(tangent):G7}");
+        Layout(Vector3Int.zero);
+        Tex("_CameraGBufferTexture2", new Color(.8f, .9f, .5f, 1));
+        mat.SetVector(T + "GridOriginSize", grid);
+        int k = dd.FindKernel("CSRayTraceProbes");
+        var ids = Buf(1);
+        ids.SetData(new uint[] { 0 });
+        var rays = Buf(64, 16);
+        var nl = Buf(1, 48);
+        var counts = Buf(128);
+        var indices = Buf(4096);
+        void Bind(string key, ComputeBuffer buf)
+        {
+            dd.SetBuffer(k, T + key, buf);
+        }
+        Bind("ActiveProbeIndices", ids);
+        Bind("ProbeStatesRO", states);
+        Bind("VoxelBits", occ);
+        Bind("CoarseGrid", low);
+        Bind("VoxelAlbedo", alb);
+        Bind("SurfacePlanes", planes);
+        Bind("RayResultsRW", rays);
+        Bind("Lights", nl);
+        Bind("LightClusterCounts", counts);
+        Bind("LightClusterIndices", indices);
+        dd.SetTexture(k, T + "IrradianceAtlasRO", irr);
+        dd.SetTexture(k, T + "DistanceAtlasRO", dist);
+        dd.SetInts(T + "ProbeGridDim", 32, 10, 32, P);
+        dd.SetInts(T + "AtlasLayout", 128, 80, 0, 0);
+        dd.SetInts(T + "ScrollOffset", 0, 0, 0, 0);
+        dd.SetInts(T + "BatchParams", 0, 1, 48, 0);
+        dd.SetVector(T + "ProbeSpacing", sp);
+        dd.SetVector(T + "GridOriginSize", grid);
+        dd.SetVector(T + "AtlasInvSize", inv);
+        dd.SetVector(T + "SkyColor", Vector4.zero);
+        dd.SetVector(T + "GroundColor", Vector4.zero);
+        dd.SetVector(T + "EquatorColor", new Vector4(0, 0, 0, 1.5f));
+        dd.SetVector(T + "SunDirIntensity", Vector4.zero);
+        dd.SetVector(T + "SunColor", Vector4.zero);
+        Vector4 Probe(int sign, float tick = 1)
+        {
+            dd.SetVector(T + "ProbeOrigin", new Vector4(.25f - sign, .25f, .25f, tick));
+            float z = 47f / 48f, x = Mathf.Sqrt(1 - z * z);
+            dd.SetVector(T + "RayRotRow0", new Vector4(x * sign, 0, z * sign, 0));
+            dd.SetVector(T + "RayRotRow1", new Vector4(0, 1, 0, 0));
+            dd.SetVector(T + "RayRotRow2", new Vector4(-z * sign, 0, x * sign, 0));
+            dd.Dispatch(k, 1, 1, 1);
+            var res = new Vector4[64];
+            rays.GetData(res);
+            return res[0];
+        }
+        var voxel = bundle.LoadAsset<ComputeShader>("Assets/TSVoxelGIVoxel.compute");
+        int resolve = voxel.FindKernel("CSResolveAlbedo");
+        voxel.SetBuffer(resolve, T + "VoxelAlbedoRW", alb);
+        voxel.SetBuffer(resolve, T + "FeedbackCandidates", candidates);
+        uint previous = 0;
+        foreach (bool flip in new[] { false, true })
+        {
+            alb.SetData(new uint[] { 0 }, 0, flat, 1);
+            foreach (float input in flip ? new[] { 3f, .1f } : new[] { .1f, 3f })
+            {
+                Tex(T + "SceneCopy", new Color(input, input, input, 1));
+                Tex("_CameraGBufferTexture0", input > 1 ? Color.green : Color.red);
+                Sample(mid, 4);
+            }
+            uint winner = ReadU(candidates);
+            voxel.Dispatch(resolve, V / 256, 1, 1);
+            Check(winner != 0 && ReadU(candidates) == 0 && ReadU(alb) != 0, "Albedo resolve");
+            if (flip)
+                Check(previous == ReadU(alb), "Feedback order changed result");
+            previous = ReadU(alb);
+            var l = Probe(1);
+            var r = Probe(-1);
+            Log($"feedback albedo={previous:X8} bounceL={l.x:G6} bounceR={r.x:G6} hit={l.w:G6}");
+            Check(l.x == 0 && r.x == 0 && Mathf.Abs(l.w - .75f) < .001f && Mathf.Abs(r.w - .75f) < .001f, "Screen light leak");
+        }
+        alb.SetData(new uint[] { 0x01808080 }, 0, flat, 1);
+        dd.SetVector(T + "SunColor", Vector4.one);
+        dd.SetVector(T + "SunDirIntensity", new Vector4(1, 0, 0, 1));
+        foreach (int blocker in new[] { 0, 40, 48 })
+        {
+            Layout(Vector3Int.zero);
+            for (int x = 32; x < 100; x += 4)
+                SetCell(x, 17, 32);
+            if (blocker > 0)
+                SetCell(32 + blocker, 16, 32);
+            occ.SetData(bits);
+            low.SetData(coarse);
+            Check(blocker == 0 ? Probe(-1).x > .1f : Probe(-1).x == 0, "Solar blocker at " + blocker);
+            Log($"sun at distance={blocker * .5f} result={Probe(-1).x:G6}");
+        }
+    }
+}

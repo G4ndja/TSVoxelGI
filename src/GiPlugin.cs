@@ -19,7 +19,7 @@ namespace TSVoxelGIprototipe
     {
         public const string PluginGuid = "com.g4ndja.tsvoxelgiprototipe";
         public const string PluginName = "TSVoxelGIprototipe";
-        public const string PluginVersion = "0.4.5";
+        public const string PluginVersion = "0.4.6";
 
         private const float ConfigSaveDebounceSeconds = 0.4f;
         private static readonly Func<bool> IsNativeInputFieldActive = ResolveInputFieldActiveGetter();
@@ -119,7 +119,7 @@ namespace TSVoxelGIprototipe
                 _migratedVoxelBiasV2.Value = true;
             }
             // Put 2.0f first in AcceptableValueList so BepInEx's internal Clamp() upgrades legacy 2.5f/3.0f configs to 2.0f
-            _cfgProbeSpacing = Config.Bind("DDGI", "ProbeSpacing", 2.0f, new ConfigDescription("Distance between adjacent probes in meters (1.0m = 31x9x31m crisp, 1.5m = 46.5x13.5x46.5m, 2.0m = 62x18x62m wide).", new AcceptableValueList<float>(2.0f, 1.5f, 1.0f)));
+            _cfgProbeSpacing = Config.Bind("DDGI", "ProbeSpacing", 2.0f, new ConfigDescription("Distance between probes in meters (1.0, 1.5 or 2.0). GI Radius controls coverage.", new AcceptableValueList<float>(2.0f, 1.5f, 1.0f)));
             _migratedProbeSpacingSub2m = Config.Bind("DDGI", "MigratedProbeSpacingSub2m", false, "Internal one-time migration replacing legacy 2.5m/3.0m spacing with 2.0m default.");
             if (!_migratedProbeSpacingSub2m.Value)
             {
@@ -131,7 +131,7 @@ namespace TSVoxelGIprototipe
             _cfgProbesPerFrame = Config.Bind("DDGI", "ProbesPerFrame", 384, new ConfigDescription("Round-robin probe updates per frame.", new AcceptableValueList<int>(192, 384, 768)));
             _cfgRaysPerProbe = Config.Bind("DDGI", "RaysPerProbe", 48, new ConfigDescription("Spherical Fibonacci rays traced per updated probe.", new AcceptableValueList<int>(32, 48, 64)));
             _cfgProbeRelocation = Config.Bind("DDGI", "ProbeRelocation", true, "Nudge probes trapped inside solid geometry into open air.");
-            _cfgGBufferAlbedo = Config.Bind("DDGI", "GBufferAlbedoFeedback", true, "Continuously refine voxel surface colors & direct/emissive radiance from the live G-Buffer.");
+            _cfgGBufferAlbedo = Config.Bind("DDGI", "GBufferAlbedoFeedback", true, "Refine diffuse surface colors from the G-Buffer. Lighting and reflections are excluded.");
         }
 
         private void ApplyConfigToState()

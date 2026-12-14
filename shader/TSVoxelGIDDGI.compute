@@ -12,7 +12,7 @@
 StructuredBuffer<uint> _TSVGI_VoxelBits;
 StructuredBuffer<uint> _TSVGI_CoarseGrid;
 StructuredBuffer<uint> _TSVGI_VoxelAlbedo;
-StructuredBuffer<uint> _TSVGI_VoxelDirectRad;
+StructuredBuffer<uint> _TSVGI_SurfacePlanes;
 
 StructuredBuffer<GiPointLight> _TSVGI_Lights;
 StructuredBuffer<uint> _TSVGI_LightClusterCounts;
@@ -36,7 +36,7 @@ Texture2D<float2> _TSVGI_DistanceAtlasRO;
 SamplerState sampler_TSVGI_IrradianceAtlasRO;
 
 float4 _TSVGI_GridOriginSize;     // xyz = voxel grid min, w = voxelSize
-float4 _TSVGI_ProbeOrigin;        // xyz = probe grid world origin, w = currentTick (1..255)
+float4 _TSVGI_ProbeOrigin;        // xyz = probe grid world origin, w = unused
 float4 _TSVGI_ProbeSpacing;       // xyz = probe spacing, w = maxProbeDist (length(spacing) * 1.5)
 int4   _TSVGI_ProbeGridDim;       // xyz = (probeX, probeY, probeZ), w = probeCount
 int4   _TSVGI_AtlasLayout;        // x = probesPerRow, y = probeRows, zw = unused
@@ -117,7 +117,9 @@ bool TraceVoxelDDA(
 
     float t = 0.0;
     float3 lastNormal = float3(0.0, 1.0, 0.0);
-    int maxSteps = 80;
+    // Each axis crosses at most ceil(abs(dir) * length) faces.
+    // Include one transition past the end even when no coarse block is empty.
+    int maxSteps = 4 + (int)ceil(dot(abs(rayDir), float3(1,1,1)) * maxDistGrid);
 
     [loop]
     for (int i = 0; i < maxSteps; ++i)
@@ -243,7 +245,7 @@ bool TraceVoxelShadow(float3 worldOrigin, float3 rayDir, float maxDistWorld)
 
     float t = 0.0;
     [loop]
-    for (int i = 0; i < 44; ++i)
+    for (int i = 0; i < 4 + (int)ceil(dot(abs(rayDir), float3(1,1,1)) * maxDistGrid); ++i)
     {
         if (tMax.x < tMax.y && tMax.x < tMax.z)
         {
@@ -531,46 +533,22 @@ void CSRayTraceProbes(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThread
         uint flatIdx = VoxelFlatIndex(hitCell);
         float3 albedo = min(UnpackAlbedo(_TSVGI_VoxelAlbedo[flatIdx]), 0.85);
 
-        // A. Live Screen Surface Cache (exact sunlit grass, fake fireplace flames, emissives)
-        float3 cachedDirectRad;
-        uint cacheStamp;
-        float cacheWeight = 0.0;
-        if (UnpackDirectRadiance(_TSVGI_VoxelDirectRad[flatIdx], cachedDirectRad, cacheStamp))
-        {
-            uint curTick = (uint)clamp(_TSVGI_ProbeOrigin.w, 1.0, 255.0);
-            uint age = (curTick >= cacheStamp) ? (curTick - cacheStamp) : (255u - cacheStamp + curTick);
-            cacheWeight = 1.0 - smoothstep(18.0, 36.0, (float)age);
-        }
-
-        // B. Analytical Direct Light (Decoupled Sun + 8x2x8 Clustered Point/Spot Lights)
+        // A colour seen by the camera cannot identify a diffuse emitter.
+        // Use the independent light lists and trace occlusion from the hit face.
         float sunBounceScale = _TSVGI_SunDirIntensity.w;
         bool sunActive = (_TSVGI_SunColor.w > 0.5);
         float3 rawSun = float3(0.0, 0.0, 0.0);
-        bool sunUnoccluded = false;
-
-        if (sunActive && (sunBounceScale > 0.001 || cacheWeight > 0.001))
+        if (sunActive && sunBounceScale > 0.001)
         {
             float3 sunDir = _TSVGI_SunDirIntensity.xyz;
             float ndl = dot(hitNormal, sunDir);
-            if (ndl > 0.0)
-            {
-                if (!TraceVoxelShadow(shadowOrigin, sunDir, 36.0))
-                {
-                    sunUnoccluded = true;
-                    rawSun = _TSVGI_SunColor.rgb * ndl;
-                }
-            }
-            else if (cacheWeight > 0.001)
-            {
-                // Stair-stepped terrain riser check so sunlit hills scale with SunBounce rather than TorchBounce
-                float3 skyCheckOrigin = hitPos + float3(0.0, 0.65 * voxelSize, 0.0);
-                sunUnoccluded = (sunDir.y > 0.02) && !TraceVoxelShadow(skyCheckOrigin, sunDir, 36.0);
-            }
+            if (ndl > 0.0 && !TraceVoxelShadow(shadowOrigin, sunDir, 36.0))
+                rawSun = _TSVGI_SunColor.rgb * ndl;
         }
 
         float torchScale = _TSVGI_EquatorColor.w;
         float3 rawTorches = float3(0.0, 0.0, 0.0);
-        if (_TSVGI_BatchParams.w > 0u && (torchScale > 0.001 || cacheWeight > 0.001))
+        if (_TSVGI_BatchParams.w > 0u && torchScale > 0.001)
         {
             // Lookup 8x2x8 cluster cell containing hitPos
             float3 volSize = float3(TSVGI_VOXEL_X, TSVGI_VOXEL_Y, TSVGI_VOXEL_Z) * voxelSize;
@@ -631,23 +609,8 @@ void CSRayTraceProbes(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThread
 
         float3 sunSurf = albedo * (rawSun * sunBounceScale);
         float3 torchSurf = SpectralSoften(torchBounceAlbedo * (rawTorches * torchScale), 0.66);
-        float3 analyticalSurfRad = sunSurf + torchSurf;
-        float3 directSurfRad = analyticalSurfRad;
+        float3 directSurfRad = sunSurf + torchSurf;
 
-        if (cacheWeight > 0.001)
-        {
-            float3 rawTorchSurf = albedo * rawTorches;
-            float3 softRawTorch = SpectralSoften(torchBounceAlbedo * rawTorches, 0.66);
-            float3 torchSub = max(rawTorchSurf, softRawTorch);
-            float3 cachedSunAndEmissive = max(0.0, cachedDirectRad - torchSub);
-            float3 maxSunCap = sunUnoccluded ? (albedo * _TSVGI_SunColor.rgb) : float3(0.0, 0.0, 0.0);
-            float3 cachedSun = min(cachedSunAndEmissive, maxSunCap);
-            float3 emissiveBounce = SpectralSoften(max(0.0, cachedSunAndEmissive - maxSunCap) * (torchScale * 0.85), 0.66);
-            float3 cachedSurfRad = torchSurf + cachedSun * sunBounceScale + emissiveBounce;
-            directSurfRad = lerp(analyticalSurfRad, cachedSurfRad, cacheWeight);
-        }
-
-        // C. Infinite Multi-Bounce GI from Previous Frame's Probe Atlas
         float multiBounce = _TSVGI_GroundColor.w;
         float3 prevBounce = float3(0.0, 0.0, 0.0);
         if (multiBounce > 0.001)
@@ -656,14 +619,16 @@ void CSRayTraceProbes(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThread
             // to avoid over-shooting across narrow 2m corridors when screen NormalBias/ViewBias are high
             float bounceNormalBias = min(_TSVGI_BlendParams.y, 0.35);
             float bounceViewBias = min(_TSVGI_BlendParams.z, 0.20);
-            float unusedConf;
-            prevBounce = DDGISampleIrradiance(
-                hitPos, hitNormal, -rayDir,
+            float3 bounceBias = hitNormal * bounceNormalBias - rayDir * bounceViewBias;
+            float3 safePos = ClipProbeBias(hitPos, bounceBias, hitNormal, _TSVGI_GridOriginSize,
+                _TSVGI_VoxelBits, _TSVGI_SurfacePlanes, true);
+            float confidence;
+            prevBounce = DDGISampleIrradianceBiased(hitPos, safePos, hitNormal,
                 _TSVGI_ProbeOrigin.xyz, _TSVGI_ProbeSpacing.xyz, _TSVGI_ScrollOffset.xyz,
                 probeCounts, (uint)_TSVGI_AtlasLayout.x, _TSVGI_AtlasInvSize,
-                bounceNormalBias, bounceViewBias,
                 _TSVGI_IrradianceAtlasRO, _TSVGI_DistanceAtlasRO, sampler_TSVGI_IrradianceAtlasRO,
-                _TSVGI_ProbeStatesRO, unusedConf);
+                _TSVGI_ProbeStatesRO, confidence);
+            prevBounce *= confidence;
         }
 
         radiance = directSurfRad + multiAlbedo * (prevBounce * multiBounce);

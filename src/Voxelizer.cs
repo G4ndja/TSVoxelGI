@@ -12,8 +12,8 @@ namespace TSVoxelGIprototipe
 {
     /// <summary>
     /// GPU 3-axis indirect mesh voxelizer for TaleSpire boards (192x64x192 @ 0.5m = 96x32x96m).
-    /// Maintains bitmask occupancy, 4x4x4 coarse empty-space grid, per-voxel Albedo, and live
-    /// pre-GI Direct/Emissive surface radiance cache populated via graphics Pass 4 (GBUFFER_FEEDBACK).
+    /// Stores occupancy, a representative surface plane and diffuse albedo.
+    /// The reprojection scratch buffer doubles as the screen sample reduction target.
     /// </summary>
     internal sealed class Voxelizer : IDisposable
     {
@@ -27,9 +27,6 @@ namespace TSVoxelGIprototipe
         public const int CoarseCount = CoarseX * CoarseY * CoarseZ;
         public const float VoxelSize = 0.5f;
 
-        private const int ExpireSlices = 64;
-        private const int ExpireSliceSize = VoxelCount / ExpireSlices;
-        private const int MaxDirectRadAgeTicks = 40;
         private const float StreamPollInterval = 0.25f;
 
         public static readonly Vector3 VolumeSize = new Vector3(VoxelX * VoxelSize, VoxelY * VoxelSize, VoxelZ * VoxelSize);
@@ -69,14 +66,14 @@ namespace TSVoxelGIprototipe
         private static readonly int IdVoxelBitsRO = Shader.PropertyToID("_TSVGI_VoxelBitsRO");
         private static readonly int IdCoarseGridRW = Shader.PropertyToID("_TSVGI_CoarseGridRW");
         private static readonly int IdVoxelAlbedoRW = Shader.PropertyToID("_TSVGI_VoxelAlbedoRW");
-        private static readonly int IdVoxelDirectRadRW = Shader.PropertyToID("_TSVGI_VoxelDirectRadRW");
+        private static readonly int IdSurfacePlanesRW = Shader.PropertyToID("_TSVGI_SurfacePlanesRW");
 
         private static readonly int IdClearSurfaceCache = Shader.PropertyToID("_TSVGI_ClearSurfaceCache");
         private static readonly int IdPruneEmptyCache = Shader.PropertyToID("_TSVGI_PruneEmptyCache");
         private static readonly int IdReprojectSrc = Shader.PropertyToID("_TSVGI_ReprojectSrc");
         private static readonly int IdReprojectDst = Shader.PropertyToID("_TSVGI_ReprojectDst");
         private static readonly int IdReprojectShift = Shader.PropertyToID("_TSVGI_ReprojectShift");
-        private static readonly int IdExpireParams = Shader.PropertyToID("_TSVGI_ExpireParams");
+        private static readonly int IdFeedbackCandidates = Shader.PropertyToID("_TSVGI_FeedbackCandidates");
 
         private static readonly int IdMasterTransforms = Shader.PropertyToID("TS_Zone_MasterTransformBuffer");
         private static readonly int IdDrawArgs = Shader.PropertyToID("TS_Zone_Draw_IndirectArgsBuffer");
@@ -103,7 +100,7 @@ namespace TSVoxelGIprototipe
         private readonly int _kClear;
         private readonly int _kCopySurface;
         private readonly int _kReproject;
-        private readonly int _kExpire;
+        private readonly int _kResolve;
         private readonly int _kCull;
         private readonly int _kCoarse;
 
@@ -111,12 +108,11 @@ namespace TSVoxelGIprototipe
         private readonly MaterialPropertyBlock _mpb = new MaterialPropertyBlock();
         private readonly CommandBuffer _cmdVoxelize = new CommandBuffer { name = "TSVoxelGI Voxelize 3-Axis" };
         private readonly int[] _reprojectShiftInts = new int[4];
-        private readonly int[] _expireParamInts = new int[4];
 
         private ComputeBuffer _voxelBits;
         private ComputeBuffer _coarseGrid;
         private ComputeBuffer _voxelAlbedo;
-        private ComputeBuffer _voxelDirectRad;
+        private ComputeBuffer _surfacePlanes;
         private ComputeBuffer _voxelScratch;
         private RenderTexture _dummyTarget;
 
@@ -147,13 +143,12 @@ namespace TSVoxelGIprototipe
         private int _lastRecordedMeshCount = -1;
         private bool _lastRecordedLinear;
         private int _feedbackJitter;
-        private int _lastExpiredTick = -1;
-        private int _expireSliceCursor;
+        private float _nextResolveAt;
 
         public ComputeBuffer VoxelBits => _voxelBits;
         public ComputeBuffer CoarseGrid => _coarseGrid;
         public ComputeBuffer VoxelAlbedo => _voxelAlbedo;
-        public ComputeBuffer VoxelDirectRad => _voxelDirectRad;
+        public ComputeBuffer SurfacePlanes => _surfacePlanes;
         public Vector3 GridOrigin { get; private set; }
         public bool HasValidVoxels { get; private set; }
         public int LastZoneCount { get; private set; }
@@ -168,14 +163,14 @@ namespace TSVoxelGIprototipe
             _kClear = _voxelCs.FindKernel("CSClearVoxels");
             _kCopySurface = _voxelCs.FindKernel("CSCopySurface");
             _kReproject = _voxelCs.FindKernel("CSReprojectSurface");
-            _kExpire = _voxelCs.FindKernel("CSExpireDirectRad");
+            _kResolve = _voxelCs.FindKernel("CSResolveAlbedo");
             _kCull = _voxelCs.FindKernel("CSCullToVoxelVolume");
             _kCoarse = _voxelCs.FindKernel("CSBuildCoarseGrid");
 
             _voxelBits = new ComputeBuffer(VoxelCount / 32, sizeof(uint), ComputeBufferType.Structured);
             _coarseGrid = new ComputeBuffer(CoarseCount, sizeof(uint), ComputeBufferType.Structured);
             _voxelAlbedo = new ComputeBuffer(VoxelCount, sizeof(uint), ComputeBufferType.Structured);
-            _voxelDirectRad = new ComputeBuffer(VoxelCount, sizeof(uint), ComputeBufferType.Structured);
+            _surfacePlanes = new ComputeBuffer(VoxelCount, sizeof(uint), ComputeBufferType.Structured);
             _voxelScratch = new ComputeBuffer(VoxelCount, sizeof(uint), ComputeBufferType.Structured);
 
             _dummyTarget = new RenderTexture(RasterW, RasterH_Z, 0, RenderTextureFormat.R8, RenderTextureReadWrite.Linear)
@@ -197,14 +192,15 @@ namespace TSVoxelGIprototipe
             _voxelCs.SetBuffer(_kClear, IdVoxelBitsRW, _voxelBits);
             _voxelCs.SetBuffer(_kClear, IdCoarseGridRW, _coarseGrid);
             _voxelCs.SetBuffer(_kClear, IdVoxelAlbedoRW, _voxelAlbedo);
-            _voxelCs.SetBuffer(_kClear, IdVoxelDirectRadRW, _voxelDirectRad);
+            _voxelCs.SetBuffer(_kClear, IdSurfacePlanesRW, _surfacePlanes);
 
-            _voxelCs.SetBuffer(_kExpire, IdVoxelDirectRadRW, _voxelDirectRad);
+            _voxelCs.SetBuffer(_kClear, IdFeedbackCandidates, _voxelScratch);
+            _voxelCs.SetBuffer(_kResolve, IdFeedbackCandidates, _voxelScratch);
+            _voxelCs.SetBuffer(_kResolve, IdVoxelAlbedoRW, _voxelAlbedo);
 
             _voxelCs.SetBuffer(_kCoarse, IdVoxelBitsRO, _voxelBits);
             _voxelCs.SetBuffer(_kCoarse, IdCoarseGridRW, _coarseGrid);
             _voxelCs.SetBuffer(_kCoarse, IdVoxelAlbedoRW, _voxelAlbedo);
-            _voxelCs.SetBuffer(_kCoarse, IdVoxelDirectRadRW, _voxelDirectRad);
         }
 
         public bool ConsumeSceneDirtyFlag()
@@ -238,7 +234,7 @@ namespace TSVoxelGIprototipe
             _sceneLightsDirty = true;
             _cmdLayoutDirty = true;
             _pendingRevoxAt = -1f;
-            _lastExpiredTick = -1;
+            _nextResolveAt = 0f;
             InvalidateCatalogCache();
             ClearVoxelBuffers(clearSurfaceCache: true);
         }
@@ -383,7 +379,7 @@ namespace TSVoxelGIprototipe
         {
             if (_voxelCs == null || _voxelBits == null) return;
             _voxelCs.SetInt(IdClearSurfaceCache, clearSurfaceCache ? 1 : 0);
-            int elementCount = clearSurfaceCache ? VoxelCount : (VoxelCount / 32);
+            int elementCount = VoxelCount;
             int groups = (elementCount + 255) / 256;
             _voxelCs.Dispatch(_kClear, groups, 1, 1);
         }
@@ -410,31 +406,13 @@ namespace TSVoxelGIprototipe
             _voxelCs.SetBuffer(_kReproject, IdReprojectDst, _voxelAlbedo);
             _voxelCs.Dispatch(_kReproject, gx, gy, gz);
 
-            // 2. Shift-preserve overlapping Direct/Emissive Radiance sequentially reusing same scratch buffer
-            _voxelCs.SetBuffer(_kCopySurface, IdReprojectSrc, _voxelDirectRad);
-            _voxelCs.SetBuffer(_kCopySurface, IdReprojectDst, _voxelScratch);
-            _voxelCs.Dispatch(_kCopySurface, copyGroups, 1, 1);
-
-            _voxelCs.SetBuffer(_kReproject, IdReprojectSrc, _voxelScratch);
-            _voxelCs.SetBuffer(_kReproject, IdReprojectDst, _voxelDirectRad);
-            _voxelCs.Dispatch(_kReproject, gx, gy, gz);
         }
 
-        public void ExpireStaleDirectRadiance(int currentTick)
+        public void ResolveFeedback(float now)
         {
-            if (!HasValidVoxels || _voxelCs == null || _voxelDirectRad == null || currentTick == _lastExpiredTick)
-                return;
-
-            _lastExpiredTick = currentTick;
-            int start = _expireSliceCursor * ExpireSliceSize;
-            _expireSliceCursor = (_expireSliceCursor + 1) & (ExpireSlices - 1);
-
-            _expireParamInts[0] = start;
-            _expireParamInts[1] = ExpireSliceSize;
-            _expireParamInts[2] = currentTick;
-            _expireParamInts[3] = MaxDirectRadAgeTicks;
-            _voxelCs.SetInts(IdExpireParams, _expireParamInts);
-            _voxelCs.Dispatch(_kExpire, (ExpireSliceSize + 255) / 256, 1, 1);
+            if (!HasValidVoxels || now < _nextResolveAt) return;
+            _nextResolveAt = now + 1f / 12f;
+            _voxelCs.Dispatch(_kResolve, (VoxelCount + 255) / 256, 1, 1);
         }
 
         private bool ExecuteVoxelization(BoardPresentation board, Vector3 prevOrigin, bool preserveSurfaceCache)
@@ -460,8 +438,9 @@ namespace TSVoxelGIprototipe
 
             if (preserveSurfaceCache)
             {
-                ClearVoxelBuffers(clearSurfaceCache: false);
                 ReprojectSurfaceBuffers(shiftX, shiftY, shiftZ);
+                // Scratch contains the old albedo after reprojection. Clear it before feedback.
+                ClearVoxelBuffers(clearSurfaceCache: false);
             }
             else
             {
@@ -567,7 +546,7 @@ namespace TSVoxelGIprototipe
             return true;
         }
 
-        public void UpdateFeedbackUniforms(int screenW, int screenH, int currentTick)
+        public void UpdateFeedbackUniforms(int screenW, int screenH)
         {
             if (_material == null)
                 return;
@@ -579,13 +558,13 @@ namespace TSVoxelGIprototipe
             _material.SetVector(IdFeedbackParams, new Vector4(
                 jx / Math.Max(1, screenW),
                 jy / Math.Max(1, screenH),
-                currentTick,
+                0f,
                 0f));
         }
 
         public void RecordGBufferFeedbackPass(CommandBuffer cmd, int screenW, int screenH)
         {
-            if (_material == null || _voxelAlbedo == null || _voxelDirectRad == null)
+            if (_material == null || _voxelScratch == null)
                 return;
 
             const int stride = 4;
@@ -595,8 +574,7 @@ namespace TSVoxelGIprototipe
             cmd.GetTemporaryRT(IdFeedbackDummy, fbW, fbH, 0, FilterMode.Point, RenderTextureFormat.R8, RenderTextureReadWrite.Linear);
             cmd.SetRenderTarget(IdFeedbackDummy);
             cmd.ClearRandomWriteTargets();
-            cmd.SetRandomWriteTarget(1, _voxelAlbedo, false);
-            cmd.SetRandomWriteTarget(2, _voxelDirectRad, false);
+            cmd.SetRandomWriteTarget(1, _voxelScratch, false);
             cmd.DrawProcedural(Matrix4x4.identity, _material, PassFeedback, MeshTopology.Triangles, 6, 1);
             cmd.ClearRandomWriteTargets();
             cmd.ReleaseTemporaryRT(IdFeedbackDummy);
@@ -703,6 +681,7 @@ namespace TSVoxelGIprototipe
             _cmdVoxelize.ClearRandomWriteTargets();
             _cmdVoxelize.SetRandomWriteTarget(1, _voxelBits, false);
             _cmdVoxelize.SetRandomWriteTarget(2, _voxelAlbedo, false);
+            _cmdVoxelize.SetRandomWriteTarget(3, _surfacePlanes, false);
 
             int offset = 0;
             int argStride = GraphicsBuffer.IndirectDrawIndexedArgs.size;
@@ -792,7 +771,7 @@ namespace TSVoxelGIprototipe
             _voxelBits?.Release();
             _coarseGrid?.Release();
             _voxelAlbedo?.Release();
-            _voxelDirectRad?.Release();
+            _surfacePlanes?.Release();
             _voxelScratch?.Release();
             _offsetBuffer?.Release();
             _transforms?.Release();
@@ -802,7 +781,7 @@ namespace TSVoxelGIprototipe
             _voxelBits = null;
             _coarseGrid = null;
             _voxelAlbedo = null;
-            _voxelDirectRad = null;
+            _surfacePlanes = null;
             _voxelScratch = null;
             _offsetBuffer = null;
             _transforms = null;

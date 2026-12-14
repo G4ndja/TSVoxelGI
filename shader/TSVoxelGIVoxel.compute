@@ -1,19 +1,19 @@
 #pragma kernel CSClearVoxels
 #pragma kernel CSCopySurface
 #pragma kernel CSReprojectSurface
-#pragma kernel CSExpireDirectRad
+#pragma kernel CSResolveAlbedo
 #pragma kernel CSCullToVoxelVolume
 #pragma kernel CSBuildCoarseGrid
 
 #include "TSVoxelGICommon.hlsl"
 
 // =============================================================================
-// 1. Clear Voxel Buffers & Reproject / Expire Surface Cache
+// 1. Clear Voxel Buffers & Reproject / Resolve Surface Cache
 // =============================================================================
 RWStructuredBuffer<uint> _TSVGI_VoxelBitsRW;
 RWStructuredBuffer<uint> _TSVGI_CoarseGridRW;
 RWStructuredBuffer<uint> _TSVGI_VoxelAlbedoRW;
-RWStructuredBuffer<uint> _TSVGI_VoxelDirectRadRW;
+RWStructuredBuffer<uint> _TSVGI_SurfacePlanesRW;
 
 StructuredBuffer<uint> _TSVGI_ReprojectSrc;
 RWStructuredBuffer<uint> _TSVGI_ReprojectDst;
@@ -21,7 +21,7 @@ RWStructuredBuffer<uint> _TSVGI_ReprojectDst;
 int _TSVGI_ClearSurfaceCache;
 int _TSVGI_PruneEmptyCache;
 int4 _TSVGI_ReprojectShift; // xyz = integer voxel delta (newGridOrigin - oldGridOrigin) / voxelSize
-uint4 _TSVGI_ExpireParams;  // x = startIndex, y = count, z = currentTick (1..255), w = maxAgeTicks
+RWStructuredBuffer<uint> _TSVGI_FeedbackCandidates;
 
 [numthreads(256, 1, 1)]
 void CSClearVoxels(uint3 id : SV_DispatchThreadID)
@@ -31,10 +31,11 @@ void CSClearVoxels(uint3 id : SV_DispatchThreadID)
         _TSVGI_VoxelBitsRW[idx] = 0u;
     if (idx < (TSVGI_COARSE_X * TSVGI_COARSE_Y * TSVGI_COARSE_Z))
         _TSVGI_CoarseGridRW[idx] = 0u;
-    if (_TSVGI_ClearSurfaceCache != 0 && idx < TSVGI_VOXEL_COUNT)
+    if (idx < TSVGI_VOXEL_COUNT)
     {
-        _TSVGI_VoxelAlbedoRW[idx] = 0u;
-        _TSVGI_VoxelDirectRadRW[idx] = 0u;
+        if (_TSVGI_ClearSurfaceCache != 0) _TSVGI_VoxelAlbedoRW[idx] = 0u;
+        _TSVGI_SurfacePlanesRW[idx] = 0u;
+        _TSVGI_FeedbackCandidates[idx] = 0u;
     }
 }
 
@@ -63,25 +64,19 @@ void CSReprojectSurface(uint3 id : SV_DispatchThreadID)
 }
 
 [numthreads(256, 1, 1)]
-void CSExpireDirectRad(uint3 id : SV_DispatchThreadID)
+void CSResolveAlbedo(uint3 id : SV_DispatchThreadID)
 {
-    uint localIdx = id.x;
-    if (localIdx >= _TSVGI_ExpireParams.y)
-        return;
-
-    uint idx = _TSVGI_ExpireParams.x + localIdx;
-    if (idx >= TSVGI_VOXEL_COUNT)
-        return;
-
-    uint packed = _TSVGI_VoxelDirectRadRW[idx];
-    uint stamp = (packed >> 24) & 255u;
-    if (stamp == 0u)
-        return;
-
-    uint curTick = clamp(_TSVGI_ExpireParams.z, 1u, 255u);
-    uint age = (curTick >= stamp) ? (curTick - stamp) : (255u - stamp + curTick);
-    if (age > _TSVGI_ExpireParams.w)
-        _TSVGI_VoxelDirectRadRW[idx] = 0u;
+    uint i = id.x;
+    if (i >= TSVGI_VOXEL_COUNT) return;
+    uint best = _TSVGI_FeedbackCandidates[i];
+    if (best == 0u) return;
+    // One thread owns each history entry. The previous raster pass reduced
+    // competing pixels by a stable key, independent of their execution order.
+    _TSVGI_FeedbackCandidates[i] = 0u;
+    uint prev = _TSVGI_VoxelAlbedoRW[i];
+    float rate = (prev >> 24) == 255u ? 0.25 : 0.65;
+    float3 next = lerp(UnpackAlbedo(prev), UnpackAlbedo(best), rate);
+    _TSVGI_VoxelAlbedoRW[i] = PackAlbedoConfidence(next, 255u);
 }
 
 // =============================================================================
@@ -229,7 +224,6 @@ void CSBuildCoarseGrid(uint3 coarseId : SV_DispatchThreadID)
                     if ((nibble & (1u << dx)) == 0u)
                     {
                         _TSVGI_VoxelAlbedoRW[flat0 + dx] = 0u;
-                        _TSVGI_VoxelDirectRadRW[flat0 + dx] = 0u;
                     }
                 }
             }

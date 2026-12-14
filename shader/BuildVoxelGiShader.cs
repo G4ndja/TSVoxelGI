@@ -20,7 +20,7 @@ public static class BuildVoxelGiShader
             !voxelCompute.HasKernel("CSClearVoxels") ||
             !voxelCompute.HasKernel("CSCopySurface") ||
             !voxelCompute.HasKernel("CSReprojectSurface") ||
-            !voxelCompute.HasKernel("CSExpireDirectRad") ||
+            !voxelCompute.HasKernel("CSResolveAlbedo") ||
             !voxelCompute.HasKernel("CSCullToVoxelVolume") ||
             !voxelCompute.HasKernel("CSBuildCoarseGrid"))
             throw new InvalidOperationException("TSVoxelGIVoxel.compute could not be compiled.");

@@ -25,6 +25,7 @@ Shader "Hidden/TSVoxelGI/Pipeline"
 
             RWStructuredBuffer<uint> _TSVGI_VoxelBitsUAV : register(u1);
             RWStructuredBuffer<uint> _TSVGI_VoxelAlbedoUAV : register(u2);
+            RWStructuredBuffer<uint> _TSVGI_SurfacePlanesUAV : register(u3);
 
             struct v2f
             {
@@ -45,11 +46,14 @@ Shader "Hidden/TSVoxelGI/Pipeline"
 
             float4 VoxFrag(v2f i) : SV_Target
             {
-                int3 cell = int3(floor((i.worldPos - _TSVGI_GridOriginSize.xyz) / _TSVGI_GridOriginSize.w));
+                float3 voxelPos = (i.worldPos - _TSVGI_GridOriginSize.xyz) / _TSVGI_GridOriginSize.w;
+                float3 planeN = cross(ddx(voxelPos), ddy(voxelPos));
+                int3 cell = int3(floor(voxelPos));
                 if (IsCellInBounds(cell))
                 {
                     uint flat = VoxelFlatIndex(cell);
                     InterlockedOr(_TSVGI_VoxelBitsUAV[flat >> 5], 1u << (flat & 31u));
+                    InterlockedMax(_TSVGI_SurfacePlanesUAV[flat], PackSurfacePlane(frac(voxelPos), planeN));
                     InterlockedMax(_TSVGI_VoxelAlbedoUAV[flat], PackAlbedoConfidence(_TSVGI_MeshAlbedo.rgb, 1u));
                 }
                 return 0;
@@ -76,6 +80,7 @@ Shader "Hidden/TSVoxelGI/Pipeline"
 
             RWStructuredBuffer<uint> _TSVGI_VoxelBitsUAV : register(u1);
             RWStructuredBuffer<uint> _TSVGI_VoxelAlbedoUAV : register(u2);
+            RWStructuredBuffer<uint> _TSVGI_SurfacePlanesUAV : register(u3);
 
             struct v2f
             {
@@ -96,11 +101,14 @@ Shader "Hidden/TSVoxelGI/Pipeline"
 
             float4 VoxFrag(v2f i) : SV_Target
             {
-                int3 cell = int3(floor((i.worldPos - _TSVGI_GridOriginSize.xyz) / _TSVGI_GridOriginSize.w));
+                float3 voxelPos = (i.worldPos - _TSVGI_GridOriginSize.xyz) / _TSVGI_GridOriginSize.w;
+                float3 planeN = cross(ddx(voxelPos), ddy(voxelPos));
+                int3 cell = int3(floor(voxelPos));
                 if (IsCellInBounds(cell))
                 {
                     uint flat = VoxelFlatIndex(cell);
                     InterlockedOr(_TSVGI_VoxelBitsUAV[flat >> 5], 1u << (flat & 31u));
+                    InterlockedMax(_TSVGI_SurfacePlanesUAV[flat], PackSurfacePlane(frac(voxelPos), planeN));
                     InterlockedMax(_TSVGI_VoxelAlbedoUAV[flat], PackAlbedoConfidence(_TSVGI_MeshAlbedo.rgb, 1u));
                 }
                 return 0;
@@ -127,6 +135,7 @@ Shader "Hidden/TSVoxelGI/Pipeline"
 
             RWStructuredBuffer<uint> _TSVGI_VoxelBitsUAV : register(u1);
             RWStructuredBuffer<uint> _TSVGI_VoxelAlbedoUAV : register(u2);
+            RWStructuredBuffer<uint> _TSVGI_SurfacePlanesUAV : register(u3);
 
             struct v2f
             {
@@ -147,11 +156,14 @@ Shader "Hidden/TSVoxelGI/Pipeline"
 
             float4 VoxFrag(v2f i) : SV_Target
             {
-                int3 cell = int3(floor((i.worldPos - _TSVGI_GridOriginSize.xyz) / _TSVGI_GridOriginSize.w));
+                float3 voxelPos = (i.worldPos - _TSVGI_GridOriginSize.xyz) / _TSVGI_GridOriginSize.w;
+                float3 planeN = cross(ddx(voxelPos), ddy(voxelPos));
+                int3 cell = int3(floor(voxelPos));
                 if (IsCellInBounds(cell))
                 {
                     uint flat = VoxelFlatIndex(cell);
                     InterlockedOr(_TSVGI_VoxelBitsUAV[flat >> 5], 1u << (flat & 31u));
+                    InterlockedMax(_TSVGI_SurfacePlanesUAV[flat], PackSurfacePlane(frac(voxelPos), planeN));
                     InterlockedMax(_TSVGI_VoxelAlbedoUAV[flat], PackAlbedoConfidence(_TSVGI_MeshAlbedo.rgb, 1u));
                 }
                 return 0;
@@ -185,7 +197,7 @@ Shader "Hidden/TSVoxelGI/Pipeline"
             StructuredBuffer<float4> _TSVGI_ProbeStates;
             StructuredBuffer<uint> _TSVGI_VoxelBits;
             StructuredBuffer<uint> _TSVGI_VoxelAlbedo;
-            StructuredBuffer<uint> _TSVGI_VoxelDirectRad;
+            StructuredBuffer<uint> _TSVGI_SurfacePlanes;
 
             float4x4 _TSVGI_InvViewProj;
             float4 _TSVGI_GridOriginSize;
@@ -274,123 +286,6 @@ Shader "Hidden/TSVoxelGI/Pipeline"
                 return worldH.xyz * rcp(worldH.w);
             }
 
-            bool IsSolidCellComp(int3 c)
-            {
-                if (!IsCellInBounds(c))
-                    return false;
-                uint f = VoxelFlatIndex(c);
-                return (_TSVGI_VoxelBits[f >> 5] & (1u << (f & 31u))) != 0u;
-            }
-
-            // Forward-only C^0-continuous voxel surface slide:
-            // - Never inspects any voxel behind worldPos (100% immune to hollow sand tiles, boulders, or thin walls).
-            // - Early-outs immediately whenever worldPos -> biasedPos stays in open air (99.5% of pixels).
-            // - Smoothly glides along solid ground/wall faces (lift = min(penetration, 0.06*v), 0 at entry!)
-            //   when downward/inward normals (e.g. pumpkin undersides) push biasedPos into a solid obstacle.
-            float3 ComputeSafeBiasedPos(float3 worldPos, float3 N, float3 V, float normalBias, float viewBias, float spacing)
-            {
-                float effNormalBias = min(normalBias, max(0.56, spacing * 0.55));
-                float effViewBias = min(viewBias, spacing * 0.35);
-                float3 rawBias = N * effNormalBias + V * effViewBias;
-                float3 biasedPos = worldPos + rawBias;
-
-                float voxelSize = _TSVGI_GridOriginSize.w;
-                float invV = rcp(voxelSize);
-                float3 g0 = _TSVGI_GridOriginSize.xyz;
-                float maxLift = 0.06 * voxelSize;
-
-                int3 wCell = int3(floor((worldPos - g0) * invV));
-                int3 bCell = int3(floor((biasedPos - g0) * invV));
-                bool bSolid = IsSolidCellComp(bCell);
-
-                int3 span = abs(bCell - wCell);
-                if (!bSolid && max(span.x, max(span.y, span.z)) <= 1)
-                    return biasedPos;
-
-                // 1. Forward Y slide (only tests cells strictly between wCell.y and bCell.y)
-                if (bCell.y < wCell.y)
-                {
-                    int solidY = (span.y >= 2 && IsSolidCellComp(int3(bCell.x, wCell.y - 1, bCell.z))) ? (wCell.y - 1) : bCell.y;
-                    int openY = solidY + 1;
-                    if (openY <= wCell.y && IsSolidCellComp(int3(bCell.x, solidY, bCell.z)) && !IsSolidCellComp(int3(bCell.x, openY, bCell.z)))
-                    {
-                        float planeY = g0.y + float(openY) * voxelSize;
-                        float pen = max(0.0, planeY - biasedPos.y);
-                        biasedPos.y = planeY + min(pen, maxLift);
-                        bCell.y = openY;
-                    }
-                }
-                else if (bCell.y > wCell.y)
-                {
-                    int solidY = (span.y >= 2 && IsSolidCellComp(int3(bCell.x, wCell.y + 1, bCell.z))) ? (wCell.y + 1) : bCell.y;
-                    int openY = solidY - 1;
-                    if (openY >= wCell.y && IsSolidCellComp(int3(bCell.x, solidY, bCell.z)) && !IsSolidCellComp(int3(bCell.x, openY, bCell.z)))
-                    {
-                        float planeY = g0.y + float(solidY) * voxelSize;
-                        float pen = max(0.0, biasedPos.y - planeY);
-                        biasedPos.y = planeY - min(pen, maxLift);
-                        bCell.y = openY;
-                    }
-                }
-
-                if (!IsSolidCellComp(bCell) && max(span.x, span.z) <= 1)
-                    return biasedPos;
-
-                // 2. Forward X slide
-                if (bCell.x < wCell.x)
-                {
-                    int solidX = (span.x >= 2 && IsSolidCellComp(int3(wCell.x - 1, bCell.y, bCell.z))) ? (wCell.x - 1) : bCell.x;
-                    int openX = solidX + 1;
-                    if (openX <= wCell.x && IsSolidCellComp(int3(solidX, bCell.y, bCell.z)) && !IsSolidCellComp(int3(openX, bCell.y, bCell.z)))
-                    {
-                        float planeX = g0.x + float(openX) * voxelSize;
-                        float pen = max(0.0, planeX - biasedPos.x);
-                        biasedPos.x = planeX + min(pen, maxLift);
-                        bCell.x = openX;
-                    }
-                }
-                else if (bCell.x > wCell.x)
-                {
-                    int solidX = (span.x >= 2 && IsSolidCellComp(int3(wCell.x + 1, bCell.y, bCell.z))) ? (wCell.x + 1) : bCell.x;
-                    int openX = solidX - 1;
-                    if (openX >= wCell.x && IsSolidCellComp(int3(solidX, bCell.y, bCell.z)) && !IsSolidCellComp(int3(openX, bCell.y, bCell.z)))
-                    {
-                        float planeX = g0.x + float(solidX) * voxelSize;
-                        float pen = max(0.0, biasedPos.x - planeX);
-                        biasedPos.x = planeX - min(pen, maxLift);
-                        bCell.x = openX;
-                    }
-                }
-
-                // 3. Forward Z slide
-                if (bCell.z < wCell.z)
-                {
-                    int solidZ = (span.z >= 2 && IsSolidCellComp(int3(bCell.x, bCell.y, wCell.z - 1))) ? (wCell.z - 1) : bCell.z;
-                    int openZ = solidZ + 1;
-                    if (openZ <= wCell.z && IsSolidCellComp(int3(bCell.x, bCell.y, solidZ)) && !IsSolidCellComp(int3(bCell.x, bCell.y, openZ)))
-                    {
-                        float planeZ = g0.z + float(openZ) * voxelSize;
-                        float pen = max(0.0, planeZ - biasedPos.z);
-                        biasedPos.z = planeZ + min(pen, maxLift);
-                        bCell.z = openZ;
-                    }
-                }
-                else if (bCell.z > wCell.z)
-                {
-                    int solidZ = (span.z >= 2 && IsSolidCellComp(int3(bCell.x, bCell.y, wCell.z + 1))) ? (wCell.z + 1) : bCell.z;
-                    int openZ = solidZ - 1;
-                    if (openZ >= wCell.z && IsSolidCellComp(int3(bCell.x, bCell.y, solidZ)) && !IsSolidCellComp(int3(bCell.x, bCell.y, openZ)))
-                    {
-                        float planeZ = g0.z + float(solidZ) * voxelSize;
-                        float pen = max(0.0, biasedPos.z - planeZ);
-                        biasedPos.z = planeZ - min(pen, maxLift);
-                        bCell.z = openZ;
-                    }
-                }
-
-                return biasedPos;
-            }
-
             float4 CompFrag(v2f i) : SV_Target
             {
                 float4 sceneSample = tex2D(_TSVGI_SceneCopy, i.uv);
@@ -440,11 +335,7 @@ Shader "Hidden/TSVoxelGI/Pipeline"
                     if (solid)
                     {
                         float3 vAlb = UnpackAlbedo(_TSVGI_VoxelAlbedo[flat]);
-                        float3 vDir;
-                        uint stamp;
-                        bool hasDir = UnpackDirectRadiance(_TSVGI_VoxelDirectRad[flat], vDir, stamp);
-                        float3 vis = hasDir ? (vAlb * 0.35 + vDir * 0.85) : vAlb;
-                        return float4(vis + edge, sceneSample.a);
+                        return float4(vAlb + edge, sceneSample.a);
                     }
                     return float4(sceneSample.rgb * 0.25 + float3(0.25, 0.03, 0.03) + edge * 0.5, sceneSample.a);
                 }
@@ -463,10 +354,11 @@ Shader "Hidden/TSVoxelGI/Pipeline"
                     return sceneSample;
 
                 float3 V = normalize(_WorldSpaceCameraPos - worldPos);
-                float3 safeBiasedPos = ComputeSafeBiasedPos(
-                    worldPos, N, V,
-                    _TSVGI_CompositeParams.z, _TSVGI_CompositeParams.w,
-                    _TSVGI_ProbeSpacing.x);
+                float spacing = _TSVGI_ProbeSpacing.x;
+                float3 bias = N * min(_TSVGI_CompositeParams.z, max(0.56, spacing * 0.55))
+                            + V * min(_TSVGI_CompositeParams.w, spacing * 0.35);
+                float3 safeBiasedPos = ClipProbeBias(worldPos, bias, N, _TSVGI_GridOriginSize,
+                    _TSVGI_VoxelBits, _TSVGI_SurfacePlanes, true);
                 int3 scrollInt = int3(round(_TSVGI_ScrollOffset.xyz));
                 float probeReadyConf;
                 float3 giIrr = DDGISampleIrradianceBiased(
@@ -492,12 +384,8 @@ Shader "Hidden/TSVoxelGI/Pipeline"
         }
 
         // =====================================================================
-        // Pass 4: Quarter-Res G-Buffer Surface Cache Feedback (Pixel Shader!)
-        // Reads guaranteed-bound _CameraDepthTexture, GBuffer0/2, and pre-GI
-        // _TSVGI_SceneCopy -> writes exact Albedo (u1) & Direct/Emissive Rad (u2).
-        // Zero _CameraDepthTexture compute binding errors, captures green grass
-        // AND fake fireplace/torch flames automatically!
-        // =====================================================================
+        // Pass 4: Choose a deterministic diffuse sample for each cell. No
+        // screen radiance, highlights, reflection probes or third-party lighting.
         Pass
         {
             Name "GBUFFER_FEEDBACK"
@@ -511,56 +399,12 @@ Shader "Hidden/TSVoxelGI/Pipeline"
 
             UNITY_DECLARE_DEPTH_TEXTURE(_CameraDepthTexture);
             sampler2D _CameraGBufferTexture0;
-            sampler2D _CameraGBufferTexture1;
             sampler2D _CameraGBufferTexture2;
-            sampler2D _TSVGI_SceneCopy;
-            sampler2D _TSVGI_GBufferAmbientCopy;
-
             StructuredBuffer<uint> _TSVGI_VoxelBits;
-            RWStructuredBuffer<uint> _TSVGI_VoxelAlbedoUAV : register(u1);
-            RWStructuredBuffer<uint> _TSVGI_VoxelDirectRadUAV : register(u2);
-
+            RWStructuredBuffer<uint> _TSVGI_FeedbackCandidates : register(u1);
             float4x4 _TSVGI_InvViewProj;
             float4 _TSVGI_GridOriginSize;
-            float4 _TSVGI_VanillaSky;
-            float4 _TSVGI_VanillaEquator;
-            float4 _TSVGI_VanillaGround;
-            float4 _TSVGI_FeedbackParams; // xy = sub-pixel uv jitter offset, z = currentTick (1..255), w = unused
-            float4 _TSVGI_DebugParams;    // y = hasExactGBufferAmbient
-
-            float3 SampleExactVanillaAmbientFb(float2 uv, float3 N, float3 albedo, float ao, float3 sceneRgb)
-            {
-                float3 estAmb = EvalAnalyticalAmbient(N, _TSVGI_VanillaSky.rgb, _TSVGI_VanillaEquator.rgb, _TSVGI_VanillaGround.rgb);
-                float3 fallbackAmb = estAmb * albedo * ao;
-                if (_TSVGI_DebugParams.y < 0.5)
-                    return min(fallbackAmb, sceneRgb);
-
-                float4 gbufAmb = tex2D(_TSVGI_GBufferAmbientCopy, uv);
-                float3 gbuf3 = max(gbufAmb.rgb, 0.0);
-                float ssaoFactor = (gbufAmb.a > 1e-4) ? saturate(ao * rcp(gbufAmb.a)) : 1.0;
-                gbuf3 *= ssaoFactor;
-
-                float ambScale = 1.35 * max(_TSVGI_VanillaSky.w, 1.0);
-                float3 emissiveGuard = max(estAmb * ambScale, float3(0.04, 0.04, 0.04)) * max(albedo, 0.02) * max(ao, 0.05);
-                return min(min(gbuf3, emissiveGuard), sceneRgb);
-            }
-
-            float3 ExtractDirectLightingFb(float3 sceneRgb, float3 ambSub)
-            {
-                const float3 kLuma = float3(0.2126, 0.7152, 0.0722);
-                float3 directChrom = max(0.0, sceneRgb - ambSub);
-
-                float lScene = dot(sceneRgb, kLuma);
-                float lAmb = dot(ambSub, kLuma);
-                float lDirect = max(0.0, lScene - lAmb);
-                float3 directHuePres = sceneRgb * (lDirect * rcp(max(lScene, 1e-5)));
-
-                float directPresence = smoothstep(0.05, 0.60, lDirect * rcp(max(lAmb, 1e-4)));
-                float warmSkew = saturate((directChrom.r - directChrom.g * 1.15) * 1.6 * rcp(max(directChrom.r, 1e-4)));
-                float preserveHue = directPresence * warmSkew * 0.94;
-
-                return lerp(directChrom, directHuePres, preserveHue);
-            }
+            float4 _TSVGI_FeedbackParams;
 
             struct v2f
             {
@@ -635,120 +479,19 @@ Shader "Hidden/TSVoxelGI/Pipeline"
                 float3 worldPos = worldH.xyz * rcp(worldH.w);
 
                 float4 gb0 = tex2D(_CameraGBufferTexture0, sampleUv);
-                float4 gb1 = tex2D(_CameraGBufferTexture1, sampleUv);
                 float4 gb2 = tex2D(_CameraGBufferTexture2, sampleUv);
                 float3 N = gb2.rgb * 2.0 - 1.0;
                 float nLen = length(N);
                 if (nLen < 1e-4) return 0;
                 N *= rcp(nLen);
 
-                float3 albedo = gb0.rgb;
-                float3 sceneCol = tex2D(_TSVGI_SceneCopy, sampleUv).rgb;
-                float3 exactVanillaAmb = SampleExactVanillaAmbientFb(sampleUv, N, albedo, gb0.a, sceneCol);
-                float3 directRad = ExtractDirectLightingFb(sceneCol, exactVanillaAmb);
-
-                float voxelSize = _TSVGI_GridOriginSize.w;
                 int3 cell;
-                bool foundSolid = TryFindSolidCell(worldPos, N, voxelSize, cell);
-                bool emissiveNeighbor = false;
-
-                // Bright emissive flame / crystal subassets often have CastShadows == Off (not in _TSVGI_VoxelBits).
-                // Paint their glow onto an adjacent solid hearth/brazier/wall voxel so fake flames emit real GI!
-                if (!foundSolid && max(directRad.r, max(directRad.g, directRad.b)) > 1.0)
-                {
-                    int3 baseC = int3(floor((worldPos - _TSVGI_GridOriginSize.xyz) / voxelSize));
-                    static const int3 offsets[7] = {
-                        int3(0, -1, 0), int3(0, -2, 0), int3(0, 1, 0),
-                        int3(1, 0, 0), int3(-1, 0, 0),
-                        int3(0, 0, 1), int3(0, 0, -1)
-                    };
-                    [unroll]
-                    for (int k = 0; k < 7; ++k)
-                    {
-                        int3 nc = baseC + offsets[k];
-                        if (IsCellInBounds(nc))
-                        {
-                            uint nf = VoxelFlatIndex(nc);
-                            if ((_TSVGI_VoxelBits[nf >> 5] & (1u << (nf & 31u))) != 0u)
-                            {
-                                cell = nc;
-                                foundSolid = true;
-                                emissiveNeighbor = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-
-                if (!foundSolid)
+                if (!TryFindSolidCell(worldPos, N, _TSVGI_GridOriginSize.w, cell))
                     return 0;
-
-                // Reject view-dependent smooth/metallic specular glints so camera angle never injects false white GI spikes
-                if (!emissiveNeighbor && gb1.a > 0.45)
-                {
-                    float specWeight = saturate((gb1.a - 0.45) * 2.5);
-                    float3 maxDiffuse = max(albedo, float3(0.04, 0.04, 0.04)) * 6.0;
-                    directRad = lerp(directRad, min(directRad, maxDiffuse), specWeight);
-                }
-
-                uint flat = VoxelFlatIndex(cell);
-                uint curTick = (uint)clamp(_TSVGI_FeedbackParams.z, 1.0, 255.0);
-                uint prevPacked = _TSVGI_VoxelDirectRadUAV[flat];
-                float3 prevRad;
-                uint prevStamp;
-                bool hasPrev = UnpackDirectRadiance(prevPacked, prevRad, prevStamp);
-
-                // Smooth, race-resilient voxel albedo EMA:
-                // - max(albedo, gb1.rgb * 0.25) prevents metallic=1 iron bands/rivets (where diffuse gb0.rgb == 0)
-                //   from punching pitch-black holes into 0.50m wood/stone voxels.
-                // - Gentle EMA + dark-crack floor eliminates 4 Hz (0.25s) black/grey square pops.
-                if (!emissiveNeighbor)
-                {
-                    const float3 kAlbLuma = float3(0.2126, 0.7152, 0.0722);
-                    float3 surfAlb = max(albedo, gb1.rgb * 0.25);
-                    uint prevAlbPacked = _TSVGI_VoxelAlbedoUAV[flat];
-                    uint prevConf = prevAlbPacked >> 24;
-                    float3 prevAlb = UnpackAlbedo(prevAlbPacked);
-
-                    if (prevConf < 255u)
-                    {
-                        float3 nextAlb = (prevConf > 0u) ? lerp(prevAlb, surfAlb, 0.45) : surfAlb;
-                        _TSVGI_VoxelAlbedoUAV[flat] = PackAlbedoConfidence(nextAlb, 255u);
-                    }
-                    else
-                    {
-                        float prevLuma = dot(prevAlb, kAlbLuma);
-                        float surfLuma = dot(surfAlb, kAlbLuma);
-                        if (!hasPrev || prevStamp != curTick)
-                        {
-                            float3 guardedAlb = max(surfAlb, prevAlb * 0.80);
-                            float3 nextAlb = lerp(prevAlb, guardedAlb, 0.12);
-                            if (any(abs(nextAlb - prevAlb) > 0.008))
-                                _TSVGI_VoxelAlbedoUAV[flat] = PackAlbedoConfidence(nextAlb, 255u);
-                        }
-                        else if (surfLuma > prevLuma + 0.03)
-                        {
-                            float3 nextAlb = lerp(prevAlb, surfAlb, 0.15);
-                            if (any(abs(nextAlb - prevAlb) > 0.008))
-                                _TSVGI_VoxelAlbedoUAV[flat] = PackAlbedoConfidence(nextAlb, 255u);
-                        }
-                    }
-                }
-
-                if (hasPrev && prevStamp == curTick)
-                {
-                    // Same tick: smoothly converge upward toward brighter sub-pixels while skipping redundant darker UAV stores
-                    if (all(directRad <= prevRad + 0.015))
-                        return 0;
-                    directRad = lerp(prevRad, max(prevRad, directRad), 0.35);
-                }
-                else if (hasPrev)
-                {
-                    // New tick (4 Hz): cap worst-case dark-subpixel race dip to -12% (0.88x) instead of -35%..100% sawtooth
-                    directRad = max(prevRad * 0.88, lerp(prevRad, directRad, 0.25));
-                }
-
-                _TSVGI_VoxelDirectRadUAV[flat] = PackDirectRadiance(directRad, curTick);
+                float3 rel = (worldPos - _TSVGI_GridOriginSize.xyz) / _TSVGI_GridOriginSize.w;
+                float3 delta = rel - float3(cell) - 0.5;
+                uint rank = 255u - (uint)round(saturate(dot(delta, delta)) * 254.0);
+                InterlockedMax(_TSVGI_FeedbackCandidates[VoxelFlatIndex(cell)], PackAlbedoConfidence(gb0.rgb, rank));
                 return 0;
             }
             ENDCG
