@@ -158,7 +158,7 @@ bool TraceVoxelDDA(
         for (int cs = 0; cs < 4; ++cs)
         {
             int3 coarse = cell >> 2;
-            if (_TSVGI_CoarseGrid[CoarseFlatIndex(coarse)] != 0u)
+            if ((_TSVGI_CoarseGrid[CoarseFlatIndex(coarse)] & 1u) != 0u)
                 break;
 
             int3 coarseMin = coarse * 4;
@@ -272,7 +272,7 @@ bool TraceVoxelShadow(float3 worldOrigin, float3 rayDir, float maxDistWorld)
         for (int cs = 0; cs < 4; ++cs)
         {
             int3 coarse = cell >> 2;
-            if (_TSVGI_CoarseGrid[CoarseFlatIndex(coarse)] != 0u)
+            if ((_TSVGI_CoarseGrid[CoarseFlatIndex(coarse)] & 1u) != 0u)
                 break;
 
             int3 coarseMin = coarse * 4;
@@ -358,8 +358,19 @@ void CSClearProbes(uint3 id : SV_DispatchThreadID)
         int3 probeCounts = _TSVGI_ProbeGridDim.xyz;
         int3 storageCoord = ProbeIndexToStorageCoord(probeIdx, probeCounts);
         int3 gridCoord = ToroidalMod(storageCoord - _TSVGI_ScrollOffset.xyz, probeCounts);
-        if (any(gridCoord < _TSVGI_ClearScrollMin.xyz) || any(gridCoord >= _TSVGI_ClearScrollMax.xyz))
-            clearThis = true;
+        if (_TSVGI_ClearScrollMin.w == 1)
+        {
+            float3 pos = _TSVGI_ProbeOrigin.xyz + float3(gridCoord) * _TSVGI_ProbeSpacing.xyz;
+            int3 cell = (int3)floor((pos - _TSVGI_GridOriginSize.xyz) / (4.0 * _TSVGI_GridOriginSize.w));
+            int3 hi = min(cell + 1, int3(TSVGI_COARSE_X, TSVGI_COARSE_Y, TSVGI_COARSE_Z) - 1);
+            int3 lo = max(cell - 1, 0);
+            for (int y = lo.y; y <= hi.y && !clearThis; ++y)
+                for (int z = lo.z; z <= hi.z && !clearThis; ++z)
+                    for (int x = lo.x; x <= hi.x; ++x)
+                        clearThis = clearThis || (_TSVGI_CoarseGrid[CoarseFlatIndex(int3(x, y, z))] & 2u) != 0u;
+        }
+        else
+            clearThis = any(gridCoord < _TSVGI_ClearScrollMin.xyz) || any(gridCoord >= _TSVGI_ClearScrollMax.xyz);
     }
 
     if (!clearThis)

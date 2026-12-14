@@ -388,5 +388,44 @@ public class VoxelRegression
             Check(Mathf.Abs(actual.r - (1 + retention)) < .01f &&
                 Mathf.Abs(actual.g - (1 + 3 * retention)) < .01f, "Distance history " + retention + " got " + actual);
         }
+
+        // Remove one occupied cell. Its coarse block must be traversable, but
+        // dependent history must still be invalidated in the scrolled grid.
+        Layout(Vector3Int.zero);
+        var history = Buf(V / 32);
+        int clear = voxel.FindKernel("CSClearVoxels");
+        voxel.SetBuffer(clear, T + "PreviousBits", history);
+        voxel.SetBuffer(clear, T + "VoxelBitsRW", occ);
+        voxel.SetBuffer(clear, T + "CoarseGridRW", low);
+        voxel.SetBuffer(clear, T + "VoxelAlbedoRW", alb);
+        voxel.SetBuffer(clear, T + "SurfacePlanesRW", planes);
+        voxel.SetBuffer(clear, T + "FeedbackCandidates", candidates);
+        voxel.SetInt(T + "ClearSurfaceCache", 1);
+        voxel.Dispatch(clear, V / 256, 1, 1);
+        int compare = voxel.FindKernel("CSBuildCoarseGrid");
+        voxel.SetBuffer(compare, T + "PreviousBits", history);
+        voxel.SetBuffer(compare, T + "VoxelBitsRO", occ);
+        voxel.SetBuffer(compare, T + "CoarseGridRW", low);
+        voxel.SetBuffer(compare, T + "VoxelAlbedoRW", alb);
+        voxel.SetInts(T + "ReprojectShift", 0, 0, 0, 0);
+        voxel.Dispatch(compare, 12, 4, 12);
+        low.GetData(coarse);
+        Check(coarse[8 + 48 * (8 + 48 * 4)] == 2u, "Removed wall detected");
+        int reset = dd.FindKernel("CSClearProbes");
+        dd.SetBuffer(reset, T + "ProbeStatesRW", states);
+        dd.SetBuffer(reset, T + "CoarseGrid", low);
+        dd.SetTexture(reset, T + "DistanceAtlasRW", dist);
+        dd.SetTexture(reset, T + "IrradianceAtlasRW", irr);
+        dd.SetVector(T + "ProbeOrigin", Vector4.zero);
+        dd.SetInts(T + "ScrollOffset", 31, 0, 0, 0);
+        dd.SetInts(T + "ClearScrollMin", 0, 0, 0, 1);
+        dd.Dispatch(reset, P / 64, 1, 1);
+        var probes = new Vector4[P];
+        states.GetData(probes);
+        Check(probes[31].w == .25f && probes[14].w == 10f, "Near and far history after wall removal");
+        voxel.Dispatch(clear, V / 256, 1, 1);
+        voxel.Dispatch(compare, 12, 4, 12);
+        low.GetData(coarse);
+        Check(coarse[8 + 48 * (8 + 48 * 4)] == 0u, "Stable empty space must not invalidate again");
     }
 }

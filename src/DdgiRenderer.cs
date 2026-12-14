@@ -155,6 +155,7 @@ namespace TSVoxelGIprototipe
         private Camera _attachedCam;
         private GiState _activeState;
         private Guid _lastBoardId;
+        private BoardPresentation _lastPresentation;
         private Vector3Int _probeGridCell;
         private Vector3Int _scrollOffset;
         private Vector3 _probeOrigin;
@@ -350,6 +351,7 @@ namespace TSVoxelGIprototipe
                 return;
 
             // 1. Clear kernel
+            _ddgiCs.SetBuffer(_kClearProbes, IdCoarseGrid, _voxelizer.CoarseGrid);
             _ddgiCs.SetBuffer(_kClearProbes, IdProbeStatesRW, _probeStates);
             _ddgiCs.SetTexture(_kClearProbes, IdIrradianceAtlasRW, _irrAtlas);
             _ddgiCs.SetTexture(_kClearProbes, IdDistanceAtlasRW, _distAtlas);
@@ -425,9 +427,10 @@ namespace TSVoxelGIprototipe
             if (!IsBoardReady(out Camera boardCam, out BoardPresentation boardPres, out Guid boardId))
             {
                 DetachCamera();
-                if (_lastBoardId != Guid.Empty)
+                if (_lastBoardId != Guid.Empty || _lastPresentation != null)
                 {
                     _lastBoardId = Guid.Empty;
+                    _lastPresentation = null;
                     _gridInitialized = false;
                     _needsFullProbeReset = true;
                     ClearPriorityQueue();
@@ -452,11 +455,12 @@ namespace TSVoxelGIprototipe
             ComputeGridLayout(spacing, radius, out int px, out int py, out int pz, out int ppr, out int prows);
             bool gridResized = EnsureProbeGridAllocated(px, py, pz, ppr, prows);
 
-            bool boardChanged = boardId != _lastBoardId;
+            bool boardChanged = boardId != _lastBoardId || !ReferenceEquals(boardPres, _lastPresentation);
             bool spacingChanged = Mathf.Abs(spacing - _activeSpacing) > 0.01f || radius != _activeRadius || gridResized;
             if (boardChanged || spacingChanged)
             {
                 _lastBoardId = boardId;
+                _lastPresentation = boardPres;
                 _activeSpacing = spacing;
                 _activeRadius = radius;
                 _gridInitialized = false;
@@ -464,7 +468,6 @@ namespace TSVoxelGIprototipe
                 ClearPriorityQueue();
                 if (boardChanged)
                 {
-                    _voxelizer.ResetBoard();
                     _lights.NotifySceneChanged();
                 }
             }
@@ -624,7 +627,35 @@ namespace TSVoxelGIprototipe
             }
 
             Vector3 targetVoxOrigin = marginLow ? desiredVoxOrigin : _voxelizer.GridOrigin;
-            _voxelizer.Update(boardPres, targetVoxOrigin, Time.unscaledTime);
+            if (!_voxelizer.Update(boardPres, targetVoxOrigin, Time.unscaledTime) ||
+                !_voxelizer.CheckOccupancyChanges || _needsFullProbeReset) return;
+            if (!_irrAtlas.IsCreated() || !_distAtlas.IsCreated())
+            {
+                _needsFullProbeReset = true;
+                return;
+            }
+            EnsureStaticGpuBindings();
+            // Compare real geometry on the GPU. A board revision alone (e.g. moving
+            // a mini) shouldn't reset the entire lighting volume.
+            DispatchClearProbes(default, default, fullReset: false, editsOnly: true);
+            if (_voxelizer.UpdatedBounds is Bounds changed)
+                PrioritizeZone(changed);
+        }
+
+        private void PrioritizeZone(Bounds changed)
+        {
+            changed.Expand(4f);
+            Vector3Int lo = Vector3Int.Max(Vector3Int.zero,
+                Vector3Int.FloorToInt((changed.min - _probeOrigin) / _activeSpacing));
+            Vector3Int hi = Vector3Int.Min(new Vector3Int(_probeX, _probeY, _probeZ),
+                Vector3Int.CeilToInt((changed.max - _probeOrigin) / _activeSpacing));
+            for (int y = lo.y; y < hi.y; y++)
+            for (int z = lo.z; z < hi.z; z++)
+            {
+                int row = (Mod(y + _scrollOffset.y, _probeY) * _probeZ + Mod(z + _scrollOffset.z, _probeZ)) * _probeX;
+                for (int x = lo.x; x < hi.x; x++)
+                    EnqueuePriorityProbe((uint)(row + Mod(x + _scrollOffset.x, _probeX)));
+            }
         }
 
         private void ClearPriorityQueue()
@@ -825,12 +856,9 @@ namespace TSVoxelGIprototipe
 
             if (_voxelizer == null || !_voxelizer.HasValidVoxels)
             {
-                if (!_cmdDirty)
-                {
-                    _preLightCmd.Clear();
-                    _compositeCmd.Clear();
-                    _cmdDirty = true;
-                }
+                _preLightCmd.Clear();
+                _compositeCmd.Clear();
+                _cmdDirty = true;
                 return;
             }
 
@@ -876,7 +904,7 @@ namespace TSVoxelGIprototipe
             _ddgiCs.SetVector(IdAtlasInvSize, new Vector4(1f / _irrAtlasW, 1f / _irrAtlasH, 1f / _distAtlasW, 1f / _distAtlasH));
         }
 
-        private void DispatchClearProbes(Vector3Int preserveMin, Vector3Int preserveMax, bool fullReset)
+        private void DispatchClearProbes(Vector3Int preserveMin, Vector3Int preserveMax, bool fullReset, bool editsOnly = false)
         {
             float maxProbeDist = Mathf.Sqrt(3f) * _activeSpacing * 1.5f;
 
@@ -888,7 +916,13 @@ namespace TSVoxelGIprototipe
             _clearMinInts[0] = preserveMin.x;
             _clearMinInts[1] = preserveMin.y;
             _clearMinInts[2] = preserveMin.z;
-            _clearMinInts[3] = fullReset ? -1 : 0;
+            _clearMinInts[3] = fullReset ? -1 : editsOnly ? 1 : 0;
+            if (editsOnly)
+            {
+                Vector3 o = _voxelizer.GridOrigin;
+                _ddgiCs.SetVector(IdGridOriginSize, new Vector4(o.x, o.y, o.z, Voxelizer.VoxelSize));
+                _ddgiCs.SetVector(IdProbeOrigin, _probeOrigin);
+            }
 
             _clearMaxInts[0] = preserveMax.x;
             _clearMaxInts[1] = preserveMax.y;

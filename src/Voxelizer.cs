@@ -109,6 +109,8 @@ namespace TSVoxelGIprototipe
         private readonly CommandBuffer _cmdVoxelize = new CommandBuffer { name = "TSVoxelGI Voxelize 3-Axis" };
         private readonly int[] _reprojectShiftInts = new int[4];
 
+        private static readonly int IdPreviousBits = Shader.PropertyToID("_TSVGI_PreviousBits");
+        private ComputeBuffer _previousBits;
         private ComputeBuffer _voxelBits;
         private ComputeBuffer _coarseGrid;
         private ComputeBuffer _voxelAlbedo;
@@ -132,7 +134,12 @@ namespace TSVoxelGIprototipe
         private ulong _lastGlobalRev;
         private uint _lastLocalRev;
         private int _lastZoneCount = -1;
-        private int _lastObservedGpuInstances = -1;
+        private int _lastStreamSignature;
+        private bool _retryCatalog;
+        private float _retryAfter;
+        private Bounds? _pendingBounds;
+        public bool CheckOccupancyChanges { get; private set; }
+        public Bounds? UpdatedBounds { get; private set; }
         private int _lastObservedCatalogCount = -1;
         private float _nextStreamPollAt;
         private float _pendingRevoxAt = -1f;
@@ -157,38 +164,49 @@ namespace TSVoxelGIprototipe
         public Voxelizer(ComputeShader voxelCs, Material pipelineMaterial, ManualLogSource log)
         {
             _log = log;
-            _voxelCs = Object.Instantiate(voxelCs);
-            _material = pipelineMaterial;
-
-            _kClear = _voxelCs.FindKernel("CSClearVoxels");
-            _kCopySurface = _voxelCs.FindKernel("CSCopySurface");
-            _kReproject = _voxelCs.FindKernel("CSReprojectSurface");
-            _kResolve = _voxelCs.FindKernel("CSResolveAlbedo");
-            _kCull = _voxelCs.FindKernel("CSCullToVoxelVolume");
-            _kCoarse = _voxelCs.FindKernel("CSBuildCoarseGrid");
-
-            _voxelBits = new ComputeBuffer(VoxelCount / 32, sizeof(uint), ComputeBufferType.Structured);
-            _coarseGrid = new ComputeBuffer(CoarseCount, sizeof(uint), ComputeBufferType.Structured);
-            _voxelAlbedo = new ComputeBuffer(VoxelCount, sizeof(uint), ComputeBufferType.Structured);
-            _surfacePlanes = new ComputeBuffer(VoxelCount, sizeof(uint), ComputeBufferType.Structured);
-            _voxelScratch = new ComputeBuffer(VoxelCount, sizeof(uint), ComputeBufferType.Structured);
-
-            _dummyTarget = new RenderTexture(RasterW, RasterH_Z, 0, RenderTextureFormat.R8, RenderTextureReadWrite.Linear)
+            try
             {
-                name = "TSVoxelGI_DummyVoxelRT",
-                useMipMap = false,
-                autoGenerateMips = false,
-                filterMode = FilterMode.Point,
-                hideFlags = HideFlags.HideAndDontSave
-            };
-            _dummyTarget.Create();
+                _voxelCs = Object.Instantiate(voxelCs);
+                _material = pipelineMaterial;
 
-            BindPersistentComputeBuffers();
-            ClearVoxelBuffers(clearSurfaceCache: true);
+                _kClear = _voxelCs.FindKernel("CSClearVoxels");
+                _kCopySurface = _voxelCs.FindKernel("CSCopySurface");
+                _kReproject = _voxelCs.FindKernel("CSReprojectSurface");
+                _kResolve = _voxelCs.FindKernel("CSResolveAlbedo");
+                _kCull = _voxelCs.FindKernel("CSCullToVoxelVolume");
+                _kCoarse = _voxelCs.FindKernel("CSBuildCoarseGrid");
+
+                _previousBits = new ComputeBuffer(VoxelCount / 32, sizeof(uint), ComputeBufferType.Structured);
+                _voxelBits = new ComputeBuffer(VoxelCount / 32, sizeof(uint), ComputeBufferType.Structured);
+                _coarseGrid = new ComputeBuffer(CoarseCount, sizeof(uint), ComputeBufferType.Structured);
+                _voxelAlbedo = new ComputeBuffer(VoxelCount, sizeof(uint), ComputeBufferType.Structured);
+                _surfacePlanes = new ComputeBuffer(VoxelCount, sizeof(uint), ComputeBufferType.Structured);
+                _voxelScratch = new ComputeBuffer(VoxelCount, sizeof(uint), ComputeBufferType.Structured);
+
+                _dummyTarget = new RenderTexture(RasterW, RasterH_Z, 0, RenderTextureFormat.R8, RenderTextureReadWrite.Linear)
+                {
+                    name = "TSVoxelGI_DummyVoxelRT",
+                    useMipMap = false,
+                    autoGenerateMips = false,
+                    filterMode = FilterMode.Point,
+                    hideFlags = HideFlags.HideAndDontSave
+                };
+                if (!_dummyTarget.Create()) throw new InvalidOperationException("Cannot create voxel raster target");
+
+                BindPersistentComputeBuffers();
+                ClearVoxelBuffers(clearSurfaceCache: true);
+            }
+            catch
+            {
+                Dispose();
+                throw;
+            }
         }
 
         private void BindPersistentComputeBuffers()
         {
+            _voxelCs.SetBuffer(_kClear, IdPreviousBits, _previousBits);
+            _voxelCs.SetBuffer(_kCoarse, IdPreviousBits, _previousBits);
             _voxelCs.SetBuffer(_kClear, IdVoxelBitsRW, _voxelBits);
             _voxelCs.SetBuffer(_kClear, IdCoarseGridRW, _coarseGrid);
             _voxelCs.SetBuffer(_kClear, IdVoxelAlbedoRW, _voxelAlbedo);
@@ -217,15 +235,19 @@ namespace TSVoxelGIprototipe
             _sceneLightsDirty = true;
             _cmdLayoutDirty = true;
             _pendingRevoxAt = -1f;
+            _retryAfter = 0f;
             InvalidateCatalogCache();
         }
 
         public void ResetBoard()
         {
+            if (_lastBoard != null) _lastBoard.OnZoneHasPresented -= ZoneChanged;
+            _pendingBounds = UpdatedBounds = null;
+            _visibleZones.Clear();
             _lastBoard = null;
             _zoneList = null;
             _lastZoneCount = -1;
-            _lastObservedGpuInstances = -1;
+            _lastStreamSignature = 0;
             _lastObservedCatalogCount = -1;
             _nextStreamPollAt = 0f;
             HasValidVoxels = false;
@@ -234,9 +256,9 @@ namespace TSVoxelGIprototipe
             _sceneLightsDirty = true;
             _cmdLayoutDirty = true;
             _pendingRevoxAt = -1f;
+            _retryAfter = 0f;
             _nextResolveAt = 0f;
             InvalidateCatalogCache();
-            ClearVoxelBuffers(clearSurfaceCache: true);
         }
 
         private void InvalidateCatalogCache()
@@ -245,29 +267,34 @@ namespace TSVoxelGIprototipe
                 _catalog[i] = default;
         }
 
+        private void ZoneChanged(ZonePresentation zone)
+        {
+            if (zone == null) return;
+            Bounds dirty = zone.ZoneBoundsWithOverlap;
+            if (HasValidVoxels && !new Bounds(GridOrigin + VolumeSize * 0.5f, VolumeSize).Intersects(dirty))
+                return;
+            if (_pendingBounds.HasValue) dirty.Encapsulate(_pendingBounds.Value);
+            _pendingBounds = dirty;
+            _geometryDirty = _sceneLightsDirty = _cmdLayoutDirty = true;
+            if (_pendingRevoxAt < 0f) _pendingRevoxAt = Time.unscaledTime + 0.1f;
+        }
+
         public bool Update(BoardPresentation boardPresentation, Vector3 desiredGridOrigin, float unscaledTime)
         {
-            if (boardPresentation == null)
-                return false;
-
-            if (_lastBoard != boardPresentation)
+            if (!ReferenceEquals(_lastBoard, boardPresentation))
             {
+                ResetBoard();
                 _lastBoard = boardPresentation;
-                _zoneList = ResolveZoneList(boardPresentation);
-                _lastZoneCount = -1;
-                _lastObservedGpuInstances = -1;
-                _lastObservedCatalogCount = -1;
-                _nextStreamPollAt = 0f;
-                _forceRevox = true;
-                _geometryDirty = true;
-                _sceneLightsDirty = true;
-                _cmdLayoutDirty = true;
-                _pendingRevoxAt = -1f;
-                InvalidateCatalogCache();
+                if (_lastBoard != null) _lastBoard.OnZoneHasPresented += ZoneChanged;
             }
-
+            if (boardPresentation == null || unscaledTime < _retryAfter) return false;
+            _zoneList ??= ResolveZoneList(boardPresentation);
             if (_zoneList == null)
+            {
+                HasValidVoxels = false;
+                _retryAfter = unscaledTime + StreamPollInterval;
                 return false;
+            }
 
             bool originChanged = !HasValidVoxels || (desiredGridOrigin - GridOrigin).sqrMagnitude > 0.01f;
             bool boardEdited = CheckBoardRevisionChanged();
@@ -291,6 +318,14 @@ namespace TSVoxelGIprototipe
             Vector3 prevOrigin = GridOrigin;
             bool preserveSurfaceCache = HasValidVoxels && !_forceRevox && !_geometryDirty && originChanged;
 
+            if (_pendingBounds.HasValue || streamedChanged || zonesChanged)
+            {
+                InvalidateCatalogCache();
+                _cmdLayoutDirty = true;
+            }
+            CheckOccupancyChanges = _geometryDirty;
+            HasValidVoxels = false;
+            _retryCatalog = false;
             GridOrigin = desiredGridOrigin;
             _forceRevox = false;
             _geometryDirty = false;
@@ -298,8 +333,20 @@ namespace TSVoxelGIprototipe
             _lastZoneCount = curZoneCount;
 
             bool ok = ExecuteVoxelization(boardPresentation, prevOrigin, preserveSurfaceCache);
-            if (!ok)
+            if (ok)
             {
+                UpdatedBounds = _pendingBounds;
+                _pendingBounds = null;
+                if (_retryCatalog)
+                {
+                    _geometryDirty = true;
+                    _pendingRevoxAt = unscaledTime + StreamPollInterval;
+                }
+            }
+            else
+            {
+                GridOrigin = prevOrigin;
+                _retryAfter = unscaledTime + 0.1f;
                 _forceRevox = true;
                 _geometryDirty = true;
             }
@@ -313,30 +360,23 @@ namespace TSVoxelGIprototipe
             _nextStreamPollAt = unscaledTime + StreamPollInterval;
 
             int catalogCount = PlaceableManager.AssetMeshRendererCount;
-            int gpuInstances = 0;
             var zones = _zoneList.GetBufferUnsafe(out int zoneLen);
+            int signature = zoneLen;
             for (int i = 0; i < zoneLen; ++i)
             {
-                var z = zones[i];
-                if (z != null && z.ZoneGpuState != null)
-                    gpuInstances += z.ZoneGpuState.MostRecentTotalInstanceCount;
+                var gpu = zones[i]?.ZoneGpuState;
+                if (gpu == null) continue;
+                unchecked
+                {
+                    signature = signature * 31 + System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(gpu);
+                    signature = signature * 31 + gpu.MostRecentTotalInstanceCount;
+                }
             }
-
-            if (_lastObservedGpuInstances < 0)
-            {
-                _lastObservedGpuInstances = gpuInstances;
-                _lastObservedCatalogCount = catalogCount;
-                return false;
-            }
-
-            if (gpuInstances != _lastObservedGpuInstances || catalogCount != _lastObservedCatalogCount)
-            {
-                _lastObservedGpuInstances = gpuInstances;
-                _lastObservedCatalogCount = catalogCount;
-                return true;
-            }
-
-            return false;
+            bool changed = _lastObservedCatalogCount >= 0 &&
+                (signature != _lastStreamSignature || catalogCount != _lastObservedCatalogCount);
+            _lastStreamSignature = signature;
+            _lastObservedCatalogCount = catalogCount;
+            return changed;
         }
 
         private bool CheckBoardRevisionChanged()
@@ -384,14 +424,8 @@ namespace TSVoxelGIprototipe
             _voxelCs.Dispatch(_kClear, groups, 1, 1);
         }
 
-        private void ReprojectSurfaceBuffers(int dx, int dy, int dz)
+        private void ReprojectSurfaceBuffers()
         {
-            _reprojectShiftInts[0] = dx;
-            _reprojectShiftInts[1] = dy;
-            _reprojectShiftInts[2] = dz;
-            _reprojectShiftInts[3] = 0;
-            _voxelCs.SetInts(IdReprojectShift, _reprojectShiftInts);
-
             int copyGroups = (VoxelCount + 255) / 256;
             int gx = VoxelX / 8;
             int gy = VoxelY / 4;
@@ -419,47 +453,13 @@ namespace TSVoxelGIprototipe
         {
             if (_dummyTarget != null && !_dummyTarget.IsCreated())
             {
-                _dummyTarget.Create();
+                if (!_dummyTarget.Create()) return false;
                 _cmdLayoutDirty = true;
             }
 
-            int shiftX = 0, shiftY = 0, shiftZ = 0;
-            if (preserveSurfaceCache)
-            {
-                shiftX = Mathf.RoundToInt((GridOrigin.x - prevOrigin.x) / VoxelSize);
-                shiftY = Mathf.RoundToInt((GridOrigin.y - prevOrigin.y) / VoxelSize);
-                shiftZ = Mathf.RoundToInt((GridOrigin.z - prevOrigin.z) / VoxelSize);
-                if (Math.Abs(shiftX) >= VoxelX || Math.Abs(shiftY) >= VoxelY || Math.Abs(shiftZ) >= VoxelZ ||
-                    (shiftX == 0 && shiftY == 0 && shiftZ == 0))
-                {
-                    preserveSurfaceCache = false;
-                }
-            }
-
-            if (preserveSurfaceCache)
-            {
-                ReprojectSurfaceBuffers(shiftX, shiftY, shiftZ);
-                // Scratch contains the old albedo after reprojection. Clear it before feedback.
-                ClearVoxelBuffers(clearSurfaceCache: false);
-            }
-            else
-            {
-                ClearVoxelBuffers(clearSurfaceCache: true);
-            }
-
+            // Validate the zone layout before overwriting the previous GPU volume.
             int meshCount = PlaceableManager.AssetMeshRendererCount;
-            if (meshCount <= 0)
-            {
-                if (preserveSurfaceCache)
-                {
-                    _voxelCs.SetInt(IdPruneEmptyCache, 1);
-                    _voxelCs.Dispatch(_kCoarse, CoarseX / 4, CoarseY / 4, CoarseZ / 4);
-                }
-                HasValidVoxels = true;
-                LastZoneCount = 0;
-                LastInstanceCount = 0;
-                return true;
-            }
+            if (meshCount <= 0) return false;
 
             EnsureCatalogCapacity(meshCount);
             Array.Clear(_counts, 0, meshCount);
@@ -478,6 +478,7 @@ namespace TSVoxelGIprototipe
                 if (!volBounds.Intersects(zone.ZoneBoundsWithOverlap)) continue;
 
                 var batches = zone.TsBatches;
+                int before = totalInstances;
                 for (int b = 0; b < batches.Length; ++b)
                 {
                     var batch = batches[b];
@@ -487,28 +488,47 @@ namespace TSVoxelGIprototipe
                     _counts[idx] += batch.InstanceCount;
                     totalInstances += batch.InstanceCount;
                 }
-                if (zone.ZoneGpuState != null && zone.ZoneGpuState.MostRecentTotalInstanceCount > 0)
-                    _visibleZones.Add(zone.ZoneGpuState);
+                var gpu = zone.ZoneGpuState;
+                if (gpu != null && gpu.MostRecentTotalInstanceCount > 0)
+                    _visibleZones.Add(gpu);
+                else if (totalInstances != before)
+                    return false;
+            }
+
+            if (totalInstances > 0)
+            {
+                EnsureTransformCapacity(totalInstances);
+                EnsureIndirectLayoutRecorded(meshCount);
             }
 
             LastZoneCount = _visibleZones.Count;
             LastInstanceCount = totalInstances;
-
-            if (totalInstances == 0 || _visibleZones.Count == 0)
+            Vector3Int shift = Vector3Int.RoundToInt((GridOrigin - prevOrigin) / VoxelSize);
+            _reprojectShiftInts[0] = shift.x;
+            _reprojectShiftInts[1] = shift.y;
+            _reprojectShiftInts[2] = shift.z;
+            _voxelCs.SetInts(IdReprojectShift, _reprojectShiftInts);
+            preserveSurfaceCache &= Math.Abs(shift.x) < VoxelX && Math.Abs(shift.y) < VoxelY &&
+                Math.Abs(shift.z) < VoxelZ && shift != Vector3Int.zero;
+            if (preserveSurfaceCache)
             {
-                if (preserveSurfaceCache)
-                {
-                    _voxelCs.SetInt(IdPruneEmptyCache, 1);
-                    _voxelCs.Dispatch(_kCoarse, CoarseX / 4, CoarseY / 4, CoarseZ / 4);
-                }
+                ReprojectSurfaceBuffers();
+                // Scratch contains the old albedo after reprojection. Clear it before feedback.
+                ClearVoxelBuffers(clearSurfaceCache: false);
+            }
+            else
+            {
+                ClearVoxelBuffers(clearSurfaceCache: true);
+            }
+
+            if (totalInstances == 0)
+            {
+                _voxelCs.SetInt(IdPruneEmptyCache, preserveSurfaceCache ? 1 : 0);
+                _voxelCs.Dispatch(_kCoarse, CoarseX / 4, CoarseY / 4, CoarseZ / 4);
                 HasValidVoxels = true;
                 return true;
             }
 
-            EnsureTransformCapacity(totalInstances);
-            EnsureIndirectLayoutRecorded(meshCount);
-
-            // 1. Copy template indirect args and run GPU zone culling
             Graphics.CopyBuffer(_argsTemplate, _argsBuffer);
             board.ShaderStateManager.GetGpuStateInternals(out var shaderStateBuffer);
 
@@ -645,16 +665,19 @@ namespace TSVoxelGIprototipe
                 return ref entry;
 
             entry = default;
-            entry.Cached = true;
-
             var renderer = PlaceableManager.GetAssetMeshRendererByGlobalIndex(index);
-            if (renderer == null || renderer.CastShadows == ShadowCastingMode.Off)
+            if (renderer == null) return ref entry;
+            if (renderer.CastShadows == ShadowCastingMode.Off)
+            {
+                entry.Cached = true;
                 return ref entry;
+            }
 
             var mesh = renderer.OccluderMesh != null ? renderer.OccluderMesh : renderer.Mesh;
             if (mesh == null || mesh.subMeshCount <= 0)
                 return ref entry;
 
+            entry.Cached = true;
             int submesh = renderer.SubMeshIndex;
             if ((uint)submesh >= (uint)mesh.subMeshCount)
             {
@@ -699,6 +722,7 @@ namespace TSVoxelGIprototipe
                 ref CatalogEntry entry = ref ResolveCatalogEntry(i, isLinear);
                 if (!entry.Drawable)
                 {
+                    if (!entry.Cached) _retryCatalog = true;
                     _initialArgs[i] = default;
                     continue;
                 }
@@ -766,7 +790,9 @@ namespace TSVoxelGIprototipe
 
         public void Dispose()
         {
+            if (_lastBoard != null) _lastBoard.OnZoneHasPresented -= ZoneChanged;
             _cmdVoxelize.Release();
+            _previousBits?.Release();
 
             _voxelBits?.Release();
             _coarseGrid?.Release();

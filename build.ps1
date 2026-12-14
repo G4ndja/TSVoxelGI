@@ -102,7 +102,7 @@ if ($RebuildShader -or $shaderStale) {
         throw "Unity shader bundle build failed (exit code $($p.ExitCode))."
     }
     $proof = Select-String -LiteralPath $logFile -Pattern '^REGRESS PASSED'
-    if (!$proof -or (Select-String -LiteralPath $logFile -Pattern 'Shader error|error CS|^Compute shader .*not set' -Quiet)) {
+    if (!$proof -or (Select-String -LiteralPath $logFile -Pattern 'Shader error|error CS|^Compute shader .*not set|Kernel at index .* is invalid' -Quiet)) {
         throw "Shader or regression test failure. See $logFile"
     }
     Write-Host $proof.Line

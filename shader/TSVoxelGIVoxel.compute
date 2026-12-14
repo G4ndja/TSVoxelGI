@@ -11,6 +11,7 @@
 // 1. Clear Voxel Buffers & Reproject / Resolve Surface Cache
 // =============================================================================
 RWStructuredBuffer<uint> _TSVGI_VoxelBitsRW;
+RWStructuredBuffer<uint> _TSVGI_PreviousBits;
 RWStructuredBuffer<uint> _TSVGI_CoarseGridRW;
 RWStructuredBuffer<uint> _TSVGI_VoxelAlbedoRW;
 RWStructuredBuffer<uint> _TSVGI_SurfacePlanesRW;
@@ -28,7 +29,10 @@ void CSClearVoxels(uint3 id : SV_DispatchThreadID)
 {
     uint idx = id.x;
     if (idx < (TSVGI_VOXEL_COUNT / 32u))
+    {
+        _TSVGI_PreviousBits[idx] = _TSVGI_VoxelBitsRW[idx];
         _TSVGI_VoxelBitsRW[idx] = 0u;
+    }
     if (idx < (TSVGI_COARSE_X * TSVGI_COARSE_Y * TSVGI_COARSE_Z))
         _TSVGI_CoarseGridRW[idx] = 0u;
     if (idx < TSVGI_VOXEL_COUNT)
@@ -200,21 +204,31 @@ void CSBuildCoarseGrid(uint3 coarseId : SV_DispatchThreadID)
         return;
 
     int3 baseCell = int3(coarseId) * 4;
-    uint anyOccupied = 0u;
+    // Bit 0 controls traversal. Bit 1 marks an actual edit, including a removed wall.
+    uint flags = 0u;
+    // Both origins snap to four voxels, so an old nibble always fits one word.
+    int3 oldBase = baseCell + _TSVGI_ReprojectShift.xyz;
+    bool overlap = IsCellInBounds(oldBase);
     bool pruneEmpty = (_TSVGI_PruneEmptyCache != 0);
 
     [loop]
-    for (int dy = 0; dy < 4 && (pruneEmpty || anyOccupied == 0u); ++dy)
+    for (int dy = 0; dy < 4; ++dy)
     {
         [loop]
-        for (int dz = 0; dz < 4 && (pruneEmpty || anyOccupied == 0u); ++dz)
+        for (int dz = 0; dz < 4; ++dz)
         {
             // 4 contiguous X voxels live inside a single 32-bit word (since baseCell.x is multiple of 4)
             uint flat0 = VoxelFlatIndex(int3(baseCell.x, baseCell.y + dy, baseCell.z + dz));
             uint word = _TSVGI_VoxelBitsRO[flat0 >> 5];
             uint nibble = (word >> (flat0 & 31u)) & 15u;
             if (nibble != 0u)
-                anyOccupied = 1u;
+                flags |= 1u;
+            if (overlap)
+            {
+                uint oldIndex = VoxelFlatIndex(oldBase + int3(0, dy, dz));
+                uint previous = (_TSVGI_PreviousBits[oldIndex >> 5] >> (oldIndex & 31u)) & 15u;
+                if (previous != nibble) flags |= 2u;
+            }
 
             if (pruneEmpty && nibble != 15u)
             {
@@ -230,5 +244,5 @@ void CSBuildCoarseGrid(uint3 coarseId : SV_DispatchThreadID)
         }
     }
 
-    _TSVGI_CoarseGridRW[CoarseFlatIndex(int3(coarseId))] = anyOccupied;
+    _TSVGI_CoarseGridRW[CoarseFlatIndex(int3(coarseId))] = flags;
 }
