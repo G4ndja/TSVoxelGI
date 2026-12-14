@@ -364,6 +364,20 @@ Shader "Hidden/TSVoxelGI/Pipeline"
                     float ratio = saturate(length(safeBiasedPos - worldPos) / max(length(bias), 1e-5));
                     return float4(1.0 - ratio, ratio, 0.0, sceneSample.a);
                 }
+                // Only for a visible receiver whose bias was clipped immediately
+                // inside the conservative shell around its own geometry.
+                float cellSize = _TSVGI_GridOriginSize.w;
+                float receiverDepth = 0.0;
+                if (length(safeBiasedPos - worldPos) < min(cellSize, length(bias) - 0.0001) && dot(N, V) > 0)
+                {
+                    int3 owner = int3(floor((worldPos - N * (cellSize * 0.15) - _TSVGI_GridOriginSize.xyz) / cellSize));
+                    if (IsCellInBounds(owner))
+                    {
+                        uint idx = VoxelFlatIndex(owner);
+                        if ((_TSVGI_VoxelBits[idx >> 5] & (1u << (idx & 31u))) != 0u)
+                            receiverDepth = cellSize;
+                    }
+                }
                 int3 scrollInt = int3(round(_TSVGI_ScrollOffset.xyz));
                 float probeReadyConf;
                 float3 giIrr = DDGISampleIrradianceBiased(
@@ -371,7 +385,7 @@ Shader "Hidden/TSVoxelGI/Pipeline"
                     _TSVGI_ProbeOrigin.xyz, _TSVGI_ProbeSpacing.xyz, scrollInt,
                     probeCounts, probesPerRow, _TSVGI_AtlasInvSize,
                     _TSVGI_IrradianceAtlas, _TSVGI_DistanceAtlas, sampler_TSVGI_IrradianceAtlas,
-                    _TSVGI_ProbeStates, probeReadyConf);
+                    _TSVGI_ProbeStates, receiverDepth, probeReadyConf);
 
                 // Smoothly blend out if surrounding probes haven't completed first trace yet (zero pop-in!)
                 float effFade = edgeFade * probeReadyConf;

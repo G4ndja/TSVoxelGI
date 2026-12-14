@@ -510,5 +510,149 @@ public class VoxelRegression
         float baseline = reference.GetData<Color>()[0].r;
         Log($"first trace={first:G6}, zero retention={baseline:G6}");
         Check(first > .5f && first <= 1.001f && Mathf.Abs(first - baseline) < .001f, "First trace should ignore old history");
+
+        // Thin props cover the same 50 cm cells as the receiver without forming a
+        // roof. Use the actual relocation, tracing, blending and final composite.
+        const int count = 9 * 9 * 5;
+        var active = new BatchEntry[count];
+        int slot = 0;
+        for (int y = 2; y <= 6; ++y)
+        for (int z = 12; z <= 20; ++z)
+        for (int x = 12; x <= 20; ++x)
+            active[slot++] = new BatchEntry { Index = (uint)(x + 32 * (z + 32 * y)), Retention = .4f };
+        var schedule = Buf(count, 8);
+        var results = Buf(count * 64, 16);
+        schedule.SetData(active);
+        foreach (int kernel in new[] { relocate, k, blend, kd })
+            dd.SetBuffer(kernel, T + "ActiveProbeIndices", schedule);
+        dd.SetBuffer(k, T + "RayResultsRW", results);
+        dd.SetBuffer(blend, T + "RayResultsRO", results);
+        dd.SetBuffer(kd, T + "RayResultsRO", results);
+        dd.SetInts(T + "ScrollOffset", 0, 0, 0, 0);
+        dd.SetInts(T + "BatchParams", 0, count, 48, 0);
+        dd.SetVector(T + "SkyColor", new Vector4(.2f, .3f, .45f, 1));
+        dd.SetVector(T + "EquatorColor", new Vector4(.15f, .2f, .25f, 1.5f));
+        dd.SetVector(T + "GroundColor", new Vector4(.09f, .09f, .09f, .72f));
+        dd.SetVector(T + "SunDirIntensity", new Vector4(.6f, .8f, 0, 1.25f));
+        dd.SetVector(T + "SunColor", new Vector4(1, .62f, .3f, 1));
+        grid = new Vector4(-16 + .0037f, -8 + .0037f, -16 + .0037f, .5f);
+        dd.SetVector(T + "GridOriginSize", grid);
+        mat.SetVector(T + "GridOriginSize", grid);
+        Tex("_CameraGBufferTexture2", new Color(.5f, 1f, .5f, 1));
+        Tex("_CameraGBufferTexture0", new Color(.5f, .5f, .5f, 1));
+        Tex(T + "SceneCopy", new Color(.3f, .3f, .3f, 1));
+        Tex(T + "GBufferAmbientCopy", new Color(.1f, .1f, .1f, 1));
+        var ground = RT(128, 128);
+        Color[] Area(float height, int debug)
+        {
+            var M = Matrix4x4.zero;
+            M.m00 = M.m21 = 2.99f;
+            M.m13 = height;
+            M.m33 = 1;
+            mat.SetMatrix(T + "InvViewProj", M);
+            mat.SetVector(T + "DebugParams", new Vector4(debug, 1, 0, 0));
+            mat.SetVector(T + "CompositeParams", new Vector4(1, .85f, .55f, .05f));
+            var cmd = new CommandBuffer();
+            cmd.SetRenderTarget(ground);
+            cmd.ClearRenderTarget(false, true, Color.black);
+            cmd.SetGlobalVector("_ProjectionParams", new Vector4(1, .1f, 100, .01f));
+            cmd.SetGlobalVector("_WorldSpaceCameraPos", new Vector4(0, 10, -2, 1));
+            cmd.DrawProcedural(Matrix4x4.identity, mat, 3, MeshTopology.Triangles, 6, 1);
+            Graphics.ExecuteCommandBuffer(cmd);
+            cmd.Release();
+            var readback = AsyncGPUReadback.Request(ground, 0, TextureFormat.RGBAFloat);
+            readback.WaitForCompletion();
+            if (readback.hasError) throw new Exception("Area readback failed");
+            return readback.GetData<Color>().ToArray();
+        }
+
+        void Warm(float step)
+        {
+            Age(.25f);
+            Fill(irr, Color.black);
+            Fill(dist, new Color(3 * step, 9 * step * step, 0));
+            var org = new Vector4(-16 * step, -3 * step, -16 * step, 0);
+            var spacing = new Vector4(step, step, step, step * 2.598f);
+            dd.SetVector(T + "ProbeOrigin", org);
+            dd.SetVector(T + "ProbeSpacing", spacing);
+            mat.SetVector(T + "ProbeOrigin", org);
+            mat.SetVector(T + "ProbeSpacing", spacing);
+            for (int i = 0; i < 8; i++)
+            {
+                Matrix4x4 rot = Matrix4x4.Rotate(Quaternion.Euler(i * 39, i * 67, i * 91));
+                for (int j = 0; j < 3; j++) dd.SetVector(T + "RayRotRow" + j, rot.GetRow(j));
+                dd.Dispatch(relocate, (count + 63) / 64, 1, 1);
+                dd.Dispatch(k, count, 1, 1);
+                dd.Dispatch(blend, count, 1, 1);
+                dd.Dispatch(kd, count, 1, 1);
+            }
+        }
+        void Bed(int mode)
+        {
+            Layout();
+            for (int x = 1; x < 64; ++x)
+            for (int z = 1; z < 64; ++z)
+            {
+                SetCell(x, 15, z);
+                if (mode == 1 && (x % 5 < 2) || mode == 2) SetCell(x, 16, z);
+            }
+            occ.SetData(bits);
+            low.SetData(coarse);
+            var solid = new uint[V];
+            for (int i = 0; i < solid.Length; i++) solid[i] = 0x01808080;
+            alb.SetData(solid);
+        }
+        foreach (float step in new[] { 1f, 2f })
+        for (int mode = 0; mode <= 2; mode++)
+        {
+            Bed(mode);
+            Warm(step);
+            float height = mode == 2 ? .035f : 0;
+            var raw = Area(height, 1);
+            var coverage = Area(height, 4);
+            var bias = Area(height, 5);
+            var final = Area(height, 0);
+            int black = 0, unsupported = 0, clipped = 0;
+            Color mean = Color.clear;
+            float diff = 0;
+            for (int i = 0; i < raw.Length; i++)
+            {
+                if (raw[i].r < .02f) black++;
+                if (coverage[i].r < .1f) unsupported++;
+                if (bias[i].r > .8f) clipped++;
+                float expected = .3f - .1f * .85f * coverage[i].r + raw[i].r * .5f;
+                if (Mathf.Abs(final[i].r - expected) > .002f || !float.IsFinite(final[i].r))
+                    throw new Exception($"Composite mismatch {i} {final[i].r} expected {expected}");
+                diff += Mathf.Abs(final[i].r - .3f);
+                mean += raw[i];
+            }
+            Check(black < raw.Length / 1000 && unsupported < raw.Length / 1000, $"GI holes, step={step}, layout={mode}, black={black}, unsupported={unsupported}");
+            if (black > 0)
+            {
+                int bad = Array.FindIndex(raw, c => c.r < .02f);
+                Log($"patch x={bad % 128} z={bad / 128} raw={raw[bad]} confidence={coverage[bad]} bias={bias[bad]}");
+            }
+            Log($"bed step={step} mode={mode} mean={mean / raw.Length} black={black} noSupport={unsupported} clipped={clipped} FinalDiff={diff / raw.Length:F4}");
+        }
+
+        // An additional solid layer represents a real roof. The open sky
+        // must not be copied into a room without any light source.
+        Bed(0);
+        for (int x = 1; x < 64; ++x)
+        for (int z = 1; z < 64; ++z)
+        {
+            SetCell(x, 20, z);
+            SetCell(x, 21, z);
+            if (x == 22 || x == 42 || z == 22 || z == 42)
+                for (int y = 16; y < 20; ++y) SetCell(x, y, z);
+        }
+        occ.SetData(bits);
+        low.SetData(coarse);
+        Warm(1f);
+        var closed = Area(0, 1);
+        float brightest = 0;
+        foreach (Color pixel in closed) brightest = Mathf.Max(brightest, pixel.b);
+        Log($"control closed room max={brightest:G5}");
+        Check(brightest < .005f, "Sky leaking into sealed room");
     }
 }

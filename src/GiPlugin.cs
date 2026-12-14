@@ -19,7 +19,7 @@ namespace TSVoxelGIprototipe
     {
         public const string PluginGuid = "com.g4ndja.tsvoxelgiprototipe";
         public const string PluginName = "TSVoxelGIprototipe";
-        public const string PluginVersion = "0.4.6";
+        public const string PluginVersion = "0.4.7";
 
         private const float ConfigSaveDebounceSeconds = 0.4f;
         private static readonly Func<bool> IsNativeInputFieldActive = ResolveInputFieldActiveGetter();

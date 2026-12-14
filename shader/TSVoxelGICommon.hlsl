@@ -275,6 +275,7 @@ float3 DDGISampleIrradianceBiased(
     Texture2D<float2> distAtlas,
     SamplerState linearClamp,
     StructuredBuffer<float4> probeStates,
+    float receiverDepth,
     out float validConfidence)
 {
     float3 relPos = (biasedPos - probeOrigin) / probeSpacing;
@@ -284,6 +285,7 @@ float3 DDGISampleIrradianceBiased(
     float3 sumIrr = float3(0.0, 0.0, 0.0);
     float sumWeight = 0.0;
     float readySum = 0.0;
+    float4 front = 0;
 
     [unroll]
     for (int i = 0; i < 8; ++i)
@@ -337,15 +339,34 @@ float3 DDGISampleIrradianceBiased(
 
         sumIrr += irr * weight;
         sumWeight += weight;
+
+        // A thin prop can fill an entire receiver voxel. In this case the
+        // probe sees the near face of that voxel, up to one cell in front
+        // of the mesh. Keep a separate estimate on the outward hemisphere.
+        // No extra atlas lookups. Never admit hits farther than one cell.
+        if (receiverDepth > 0.0)
+        {
+            float facing = dot(dirToProbeUnbiased, N);
+            float gap = (distToProbe - distMoments.x) * saturate(facing);
+            float support = smoothstep(0.25, 0.75, facing) *
+                (1.0 - smoothstep(receiverDepth * 0.92, receiverDepth * 1.20, gap));
+            float3 axis = max(tri, 0.065);
+            front += float4(irr, 1.0) * (support * axis.x * axis.y * axis.z);
+        }
     }
 
     // Only replace ambient when a real, visible probe contributed. A
     // measured zero radiance remains black; missing data keeps vanilla.
     validConfidence = saturate(readySum * 2.0) * smoothstep(1e-6, 0.0035, sumWeight);
-    if (sumWeight <= 1e-6)
-        return float3(0.0, 0.0, 0.0);
-
-    float3 result = sumIrr * rcp(sumWeight);
+    float3 result = sumIrr * rcp(max(sumWeight, 1e-6));
+    if (receiverDepth > 0.0)
+    {
+        float rescue = (1.0 - validConfidence) * smoothstep(0.0003, 0.018, front.w);
+        float confidence = validConfidence + rescue;
+        result = (result * validConfidence + front.rgb * (rescue / max(front.w, 1e-6)))
+            / max(confidence, 1e-6);
+        validConfidence = confidence;
+    }
     result *= result;
     return result;
 }

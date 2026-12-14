@@ -643,7 +643,7 @@ void CSRayTraceProbes(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThread
                 _TSVGI_ProbeOrigin.xyz, _TSVGI_ProbeSpacing.xyz, _TSVGI_ScrollOffset.xyz,
                 probeCounts, (uint)_TSVGI_AtlasLayout.x, _TSVGI_AtlasInvSize,
                 _TSVGI_IrradianceAtlasRO, _TSVGI_DistanceAtlasRO, sampler_TSVGI_IrradianceAtlasRO,
-                _TSVGI_ProbeStatesRO, confidence);
+                _TSVGI_ProbeStatesRO, 0.0, confidence);
             prevBounce *= confidence;
         }
 
