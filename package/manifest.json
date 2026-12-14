@@ -2,7 +2,7 @@
   "name": "TSVoxelGIprototipe",
   "version_number": "0.4.6",
   "website_url": "https://github.com/G4ndja/TSVoxelGI",
-  "description": "Vibecoded experimental software Voxel-DDGI global illumination prototype for TaleSpire (DX11). Real-time sky occlusion, sun & torch multi-bounce, compatible with TSCustomLut, TSDynamicLights & TSDynamicFoV.",
+  "description": "Vibecoded experimental Voxel-DDGI for TaleSpire on DirectX 11. Adds indirect sky, sun and torch lighting, indoor occlusion and live debug views. English and Russian controls.",
   "dependencies": [
     "bbepisTaleSpire-BepInExPack-5.4.22"
   ]

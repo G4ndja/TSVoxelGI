@@ -1,5 +1,25 @@
 # Changelog
 
+## v0.4.6
+
+### English
+
+- Fixed sharp jumps in indirect lighting where sloped surfaces cross voxel boundaries. Missing or trapped probes now preserve the original ambient light.
+- Limited screen feedback to diffuse color. Removed reflection-driven lighting through thin walls and made competing color samples deterministic.
+- Extended shadow traversal to distant blockers and restored native spotlight cones.
+- Updated light and distance history using time since each probe was last traced. Board edits invalidate nearby probes and moving the camera leaves part of the update budget for existing lighting.
+- Retried streamed geometry, added a smaller grid fallback, released idle GPU resources and added Confidence and Bias views. The footer reports the active grid and estimated refresh cycle.
+- Added Direct3D 11 regression checks to the shader build.
+
+### Русский
+
+- Исправлены скачки освещения на наклонных поверхностях у границ вокселей. При отсутствии пригодных проб сохраняется исходный фоновый свет.
+- Кэш экрана теперь уточняет только цвет материала. Блики перестали освещать обратную сторону стены. Результат выбора цвета больше не зависит от порядка записи пикселей.
+- Исправлена проверка дальних преград на пути света и восстановлен конус штатных прожекторов TaleSpire.
+- История света и расстояний учитывает время с последнего замера каждой пробы. Правки карты сбрасывают историю рядом с изменённой геометрией. При движении камеры часть бюджета сохраняется для уже видимой области.
+- Добавлены повторная загрузка геометрии, резервная сетка меньшего размера, освобождение видеопамяти при простое и режимы «Доверие к GI» и «Смещение». В окне видны размер сетки и длительность цикла.
+- Сборка шейдеров запускает проверки на Direct3D 11.
+
 ## v0.4.5
 
 ### English

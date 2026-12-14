@@ -4,47 +4,59 @@
 
 ## English
 
-Experimental client-side **Voxel-DDGI** global illumination prototype for TaleSpire (DirectX 11).
-
-Replaces TaleSpire's flat uniform ambient fill with real-time world-space bounce lighting and sky occlusion. Rooms remain genuinely dark even when roofs are sliced off with the board cut tool, while sunlight, torches, and dynamic lights bounce naturally off walls, floors, and ceilings.
-
-### Features
-- **True Indoor Occlusion**: Hidden roof tiles still block outdoor sky and sunlight, leaving interiors dark except near windows, doorways, and light sources.
-- **Multi-Bounce Colored Light**: Bounces sunlight, skylight, native TaleSpire torches/braziers, and custom `TSDynamicLights` point/spot lights across nearby surfaces.
-- **Noise-Free World-Space Probes**: Accumulates indirect lighting in world space without screen-space SVGF ghosting or blur.
-- **Built for Suite Compatibility**: Designed to coexist cleanly alongside `TSCustomLut`, `TSDynamicLights`, `TSDynamicFoV`, and `TSDynamicWeather-Effects`.
-- **Prototype Debug Controls**: Includes instant `Hold: Before` comparison, `GI Only` and `Voxels` debug views, and a bilingual `EN / RU` UI.
+TSVoxelGI adds indirect lighting to TaleSpire on your screen. It uses a 3D grid of probes to estimate how much light reaches a surface from the sky, the sun and nearby lights. Walls and roofs can block that light. The prototype requires DirectX 11, compute shaders and deferred shading.
 
 ### Controls
-- **`F8`** (or the **Voxel GI** icon on TaleSpire's right-side dock) — Open or close the `TSVoxelGI Prototype` menu (rebindable via your mod manager's Config editor).
-- **`Esc`** — Close the menu.
-- **Right-Click on any slider** — Reset that slider to its default value.
+
+- Press **F8** or use the **Voxel GI** dock button. **Esc** closes the menu. You can rebind F8 in your mod manager’s config editor.
+- Hold **Before** to see the original image. Right-click a slider to restore its default. **EN / RU** changes the language.
+- **Ambient Replace** controls how much of the original ambient light the mod replaces. Until probes have usable data, the original lighting stays visible.
+- **Screen Cache** samples diffuse surface color. A bright reflection or a glowing texture alone adds no extra light. Torches and spotlights with actual light sources still contribute.
+- **Re-Voxelize** rebuilds geometry and lighting. Use it to compare settings from a fresh start. Allow time for the probes to update.
+
+### Tuning and diagnostics
+
+Closer probe spacing improves spatial detail and increases memory use. For faster updates, reduce the radius or increase the number of probes per frame. The latter costs more GPU time. The footer estimates the frames per cycle for a stationary camera. At 1 m spacing, 32 m radius and 384 probes per frame, a full cycle takes about 235 frames.
+
+| View | What to look for |
+| --- | --- |
+| Final | The game with indirect lighting applied. |
+| GI Only | Indirect lighting before surface color and material occlusion. |
+| Voxels | Occupied cells and cached diffuse color. |
+| Confidence | White means full coverage. Black means the original ambient is preserved. |
+| Bias | Green means the sampling offset fits. Red means an obstacle shortened it. |
 
 ### Installation
-- Install via **Gale** or **r2modman** by importing the `.zip` archive from Releases.
 
----
+Import the mod ZIP as a local mod in **Gale** or **r2modman**. The package keeps its original ID `TSVoxelGIprototipe` so previous settings carry over. For a local build with the GPU checks, run `.\build.ps1 -RebuildShader -SkipGale` in PowerShell with Unity 2021.3, TaleSpire and the configured BepInEx profile installed.
 
 ## Русский
 
-Экспериментальный клиентский прототип глобального освещения **Voxel-DDGI** для TaleSpire (DirectX 11).
-
-Заменяет плоский равномерный ambient-свет TaleSpire на реальное мировое переотражённое освещение и честное перекрытие неба. Помещения остаются по-настоящему тёмными даже при срезанной крыше, а солнечный свет, факелы и динамические источники естественно отражаются от стен, полов и потолков.
-
-### Возможности
-- **Честное затемнение помещений**: крыши, скрытые срезом высоты, продолжают перекрывать небо и солнце, оставляя интерьеры тёмными везде, кроме окон, проёмов и источников света.
-- **Цветные мульти-отскоки**: переотражает свет солнца, неба, встроенных факелов/жаровен TaleSpire и кастомных источников из `TSDynamicLights`.
-- **Чистая картинка без SVGF-шума**: свет накапливается в мировых пробах без шлейфов и мыла при вращении камеры.
-- **Совместимость с другими модами**: рассчитан на совместную работу с `TSCustomLut`, `TSDynamicLights`, `TSDynamicFoV` и `TSDynamicWeather-Effects`.
-- **Инструменты прототипа**: кнопка сравнения `Удерж.: До`, режимы отладки `Только GI` и `Воксели`, двуязычный интерфейс `EN / RU`.
+TSVoxelGI добавляет непрямое освещение в TaleSpire только на вашем экране. Мод расставляет в пространстве точки замера света, или пробы. По ним он оценивает, сколько света от неба, солнца и ближайших ламп попадает на поверхности с учётом стен и крыш. Прототипу нужны DirectX 11, вычислительные шейдеры и отложенный рендеринг.
 
 ### Управление
-- **`F8`** (или иконка **Воксельный GI** на правой боковой панели TaleSpire) — Открыть / закрыть окно `TSVoxelGI Prototype` (клавиша переназначается в Config editor менеджера модов).
-- **`Esc`** — Закрыть окно.
-- **ПКМ по любому ползунку** — Сбросить параметр на значение по умолчанию.
+
+- **F8** или кнопка **Voxel GI** на боковой панели открывает меню. **Esc** закрывает его. Переназначить F8 можно в редакторе настроек менеджера модов.
+- Удерживайте **«До»**, чтобы увидеть исходную картинку. ПКМ по ползунку сбрасывает его значение. **EN / RU** меняет язык.
+- **Замена Ambient** задаёт долю фонового освещения, которую заменяет мод. Пока пробы не получили пригодных данных, сохраняется исходное освещение.
+- **Кэш экрана** уточняет цвет поверхности. Блики и светящиеся текстуры сами по себе не освещают соседние объекты. Свет от факелов и прожекторов с реальными источниками учитывается.
+- **Перевокселизировать** заново строит геометрию и пересчитывает свет. При сравнении настроек дождитесь обновления проб.
+
+### Настройка и диагностика
+
+Чем меньше шаг проб, тем подробнее освещение и тем больше требуется видеопамяти. Чтобы ускорить обновление, уменьшите радиус или увеличьте число проб на кадр. Второй способ увеличит нагрузку на видеокарту. Внизу окна показана примерная длительность цикла при неподвижной камере. При шаге 1 м, радиусе 32 м и бюджете 384 пробы на кадр полный обход занимает около 235 кадров.
+
+| Режим | Что показывает |
+| --- | --- |
+| Итог | Картинку игры с непрямым освещением. |
+| Только GI | Непрямой свет до применения цвета материала и его карты затенения. |
+| Воксели | Занятые ячейки и сохранённый цвет поверхности. |
+| Доверие к GI | Белый показывает полное покрытие пробами. На чёрных участках сохраняется исходный фоновый свет. |
+| Смещение | Зелёный означает полное смещение точки замера. Красный показывает, где смещение ограничено препятствием. |
 
 ### Установка
-- Установите через **Gale** или **r2modman**, импортировав `.zip`-архив из раздела Releases.
+
+Импортируйте ZIP как локальный мод в **Gale** или **r2modman**. Пакет сохранил прежнее имя `TSVoxelGIprototipe`, поэтому настройки переносятся при обновлении. Для локальной сборки с проверками на видеокарте выполните в PowerShell `.\build.ps1 -RebuildShader -SkipGale`. Понадобятся Unity 2021.3, TaleSpire и настроенный профиль BepInEx.
 
 ---
 
@@ -52,5 +64,5 @@ Replaces TaleSpire's flat uniform ambient fill with real-time world-space bounce
 
 - Built-in `"Installed Mods:"` registration and modding flag support adapted from [SetInjectionFlag](https://github.com/TaleSpire-Modding/SetInjectionFlag) (`Barry Coding`, `HolloFox`, MIT).
 - Algorithms adapted from Dynamic Diffuse Global Illumination (*Majercik et al.*, JCGT 2019/2021), Octahedral Unit Vector Encoding (*Cigolle et al.*, JCGT 2014), 3D DDA (*Amanatides & Woo*, 1987), and 3-Axis GPU Voxelization (*Crassin & Green*, 2012).
-- Full notices: [THIRD-PARTY-NOTICES.md](https://github.com/G4ndja/TSVoxelGIprototipe/blob/main/THIRD-PARTY-NOTICES.md).
-- Licensed under the [MIT License](https://github.com/G4ndja/TSVoxelGIprototipe/blob/main/LICENSE).
+- See [THIRD-PARTY-NOTICES.md](https://github.com/G4ndja/TSVoxelGI/blob/main/THIRD-PARTY-NOTICES.md).
+- Licensed under the [MIT License](https://github.com/G4ndja/TSVoxelGI/blob/main/LICENSE).
