@@ -1,4 +1,4 @@
-# TSVoxelGIprototipe
+# TSVoxelGI
 
 > **Vibecoded**
 
