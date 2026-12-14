@@ -50,6 +50,7 @@ public class VoxelRegression
         var t = new RenderTexture(w, h, 0, fmt, RenderTextureReadWrite.Linear);
         t.wrapMode = TextureWrapMode.Clamp;
         t.filterMode = FilterMode.Bilinear;
+        t.enableRandomWrite = fmt == RenderTextureFormat.RGHalf || fmt == RenderTextureFormat.ARGBHalf;
         t.Create();
         toDestroy.Add(t);
         return t;
@@ -278,8 +279,8 @@ public class VoxelRegression
         Tex("_CameraGBufferTexture2", new Color(.8f, .9f, .5f, 1));
         mat.SetVector(T + "GridOriginSize", grid);
         int k = dd.FindKernel("CSRayTraceProbes");
-        var ids = Buf(1);
-        ids.SetData(new uint[] { 0 });
+        var ids = Buf(1, 8);
+        ids.SetData(new[] { Vector2.zero });
         var rays = Buf(64, 16);
         var nl = Buf(1, 48);
         var counts = Buf(128);
@@ -363,6 +364,29 @@ public class VoxelRegression
             low.SetData(coarse);
             Check(blocker == 0 ? Probe(-1).x > .1f : Probe(-1).x == 0, "Solar blocker at " + blocker);
             Log($"sun at distance={blocker * .5f} result={Probe(-1).x:G6}");
+        }
+
+        // A mature probe must forget a stale wall according to its own retention.
+        Age(10);
+        var samples = new Vector4[64];
+        for (int i = 0; i < samples.Length; i++) samples[i].w = 1;
+        rays.SetData(samples);
+        int kd = dd.FindKernel("CSBlendDistance");
+        dd.SetBuffer(kd, T + "ActiveProbeIndices", ids);
+        dd.SetBuffer(kd, T + "ProbeStatesRO", states);
+        dd.SetBuffer(kd, T + "RayResultsRO", rays);
+        dd.SetTexture(kd, T + "DistanceAtlasRW", dist);
+        foreach (float retention in new[] { 0f, .25f, .75f })
+        {
+            Fill(dist, new Color(2, 4, 0));
+            ids.SetData(new[] { new Vector2(0f, retention) });
+            dd.Dispatch(kd, 1, 1, 1);
+            var request = AsyncGPUReadback.Request(dist, 0, 7, 1, 7, 1, 0, 1, TextureFormat.RGBAFloat);
+            request.WaitForCompletion();
+            Check(!request.hasError, "Distance atlas readback");
+            var actual = request.GetData<Color>()[0];
+            Check(Mathf.Abs(actual.r - (1 + retention)) < .01f &&
+                Mathf.Abs(actual.g - (1 + 3 * retention)) < .01f, "Distance history " + retention + " got " + actual);
         }
     }
 }

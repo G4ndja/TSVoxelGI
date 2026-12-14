@@ -107,7 +107,15 @@ namespace TSVoxelGIprototipe
         private readonly uint[] _priorityQueue = new uint[MaxProbeCount];
         private readonly bool[] _inPriorityQueue = new bool[MaxProbeCount];
         private readonly uint[] _batchStamp = new uint[MaxProbeCount];
-        private readonly uint[] _activeProbeBatch = new uint[MaxBatchProbes];
+        // Matches ActiveProbe in TSVoxelGIDDGI.compute. Index is a physical (toroidal) slot.
+        private struct ActiveProbe
+        {
+            public uint Index;
+            public float Retention;
+        }
+        private readonly ActiveProbe[] _activeProbeBatch = new ActiveProbe[MaxBatchProbes];
+        private readonly double[] _lastTraceTime = new double[MaxProbeCount];
+        private int _warmupRemaining;
         private readonly int[] _priorityYOrder = new int[MaxProbeY];
         private uint _currentBatchStamp = 1;
         private int _pqHead;
@@ -225,7 +233,7 @@ namespace TSVoxelGIprototipe
                     : RenderTextureFormat.ARGBHalf;
 
                 _rayResults = new ComputeBuffer(MaxBatchProbes * MaxRaysPerProbe, 16, ComputeBufferType.Structured);
-                _activeProbeIndicesBuffer = new ComputeBuffer(MaxBatchProbes, sizeof(uint), ComputeBufferType.Structured);
+                _activeProbeIndicesBuffer = new ComputeBuffer(MaxBatchProbes, sizeof(uint) + sizeof(float), ComputeBufferType.Structured);
 
                 ComputeGridLayout(_activeSpacing, _activeRadius, out int px, out int py, out int pz, out int ppr, out int prows);
                 EnsureProbeGridAllocated(px, py, pz, ppr, prows, forceAllocate: true);
@@ -622,6 +630,7 @@ namespace TSVoxelGIprototipe
         private void ClearPriorityQueue()
         {
             _pqHead = 0;
+            _warmupRemaining = 0;
             _pqTail = 0;
             _pqCount = 0;
             Array.Clear(_inPriorityQueue, 0, _probeCount);
@@ -737,41 +746,46 @@ namespace TSVoxelGIprototipe
             return next;
         }
 
-        private int FillActiveProbeBatch(int batchCount)
+        private int FillActiveProbeBatch(int batchCount, float stability)
         {
             int filled = 0;
             uint stamp = NextBatchStamp();
 
-            // 1. Drain priority queue FIRST (newly scrolled edge probes get traced immediately on Frame 0!)
+            // A full warm-up already visits every slot. Later, reserve a quarter of
+            // each burst for established lighting even while continuously panning.
+            int regular = _warmupRemaining > 0 ? 0 : Math.Max(batchCount / 4, batchCount - _pqCount);
+            int maxScan = Math.Min(_probeCount, batchCount * 3);
+            for (int i = 0; i < maxScan && filled < regular; i++)
+            {
+                uint idx = (uint)_batchCursor;
+                _batchCursor = (_batchCursor + 1) % _probeCount;
+                if (_inPriorityQueue[idx] || _batchStamp[idx] == stamp)
+                    continue;
+                _batchStamp[idx] = stamp;
+                _activeProbeBatch[filled++].Index = idx;
+            }
             while (filled < batchCount && _pqCount > 0)
             {
                 uint idx = _priorityQueue[_pqHead];
                 _pqHead = (_pqHead + 1) % _probeCount;
                 _pqCount--;
+                if (_warmupRemaining > 0) _warmupRemaining--;
                 _inPriorityQueue[idx] = false;
-                if (_batchStamp[idx] != stamp)
-                {
-                    _batchStamp[idx] = stamp;
-                    _activeProbeBatch[filled++] = idx;
-                }
+                _activeProbeBatch[filled++].Index = idx;
             }
 
-            // 2. Fill remaining budget with steady round-robin probes, skipping any probe already in this batch
-            int scanned = 0;
-            while (filled < batchCount && scanned < _probeCount)
+            double now = Time.unscaledTimeAsDouble;
+            float slider = Mathf.Clamp(stability, 0.60f, 0.97f);
+            float tau = Mathf.Lerp(0.35f, 2.8f, Mathf.Pow((slider - 0.60f) / 0.37f, 1.4f));
+            for (int i = 0; i < filled; ++i)
             {
-                uint idx = (uint)_batchCursor;
-                _batchCursor = (_batchCursor + 1) % _probeCount;
-                scanned++;
-                if (_batchStamp[idx] == stamp)
-                    continue;
-                _batchStamp[idx] = stamp;
-                _activeProbeBatch[filled++] = idx;
+                uint idx = _activeProbeBatch[i].Index;
+                double last = _lastTraceTime[idx];
+                _lastTraceTime[idx] = now;
+                _activeProbeBatch[i].Retention = last <= 0 ? 0f : Mathf.Exp(-(float)Math.Max(0, now - last) / tau);
             }
-
             if (filled > 0)
                 _activeProbeIndicesBuffer.SetData(_activeProbeBatch, 0, 0, filled);
-
             return filled;
         }
 
@@ -835,6 +849,8 @@ namespace TSVoxelGIprototipe
                 DispatchClearProbes(Vector3Int.zero, Vector3Int.zero, fullReset: true);
                 ClearPriorityQueue();
                 SeedFullResetPriorityOrder();
+                _warmupRemaining = _pqCount;
+                Array.Clear(_lastTraceTime, 0, _probeCount);
                 _needsFullProbeReset = false;
                 _batchCursor = 0;
             }
@@ -897,16 +913,9 @@ namespace TSVoxelGIprototipe
             int targetBudget = _pqCount > baseBudget ? Mathf.Min(baseBudget * 2, MaxBatchProbes) : baseBudget;
             int raysPerProbe = Mathf.Clamp(state.RaysPerProbe, 16, MaxRaysPerProbe);
 
-            int batchCount = FillActiveProbeBatch(targetBudget);
+            int batchCount = FillActiveProbeBatch(targetBudget, state.Hysteresis);
             if (batchCount <= 0)
                 return;
-
-            float dt = Mathf.Clamp(Time.unscaledDeltaTime, 0.001f, 0.1f);
-            float refProbes = Mathf.Min(_probeCount, 16384f);
-            float probeUpdatePeriod = dt * (refProbes / baseBudget);
-            float slider = Mathf.Clamp(state.Hysteresis, 0.60f, 0.97f);
-            float tau = Mathf.Lerp(0.35f, 2.8f, Mathf.Pow((slider - 0.60f) / 0.37f, 1.4f));
-            float effectiveHysteresis = Mathf.Clamp(Mathf.Exp(-probeUpdatePeriod / tau), 0.72f, 0.990f);
 
             float maxProbeDist = Mathf.Sqrt(3f) * _activeSpacing * 1.5f;
             Quaternion rot = NextQuasiRandomRotation();
@@ -943,7 +952,7 @@ namespace TSVoxelGIprototipe
             _ddgiCs.SetVector(IdRayRotRow2, rotMat.GetRow(2));
             _ddgiCs.SetInts(IdBatchParams, _batchInts);
             _ddgiCs.SetVector(IdBlendParams, new Vector4(
-                effectiveHysteresis,
+                0f,
                 state.NormalBias,
                 state.ViewBias,
                 state.ProbeRelocation ? 1f : 0f));

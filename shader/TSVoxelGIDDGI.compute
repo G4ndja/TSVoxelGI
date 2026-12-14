@@ -19,7 +19,12 @@ StructuredBuffer<uint> _TSVGI_LightClusterCounts;
 StructuredBuffer<uint> _TSVGI_LightClusterIndices;
 
 // Priority + round-robin list of probe indices to update this frame
-StructuredBuffer<uint> _TSVGI_ActiveProbeIndices;
+struct ActiveProbe
+{
+    uint Index;
+    float Retention;
+};
+StructuredBuffer<ActiveProbe> _TSVGI_ActiveProbeIndices;
 
 RWStructuredBuffer<float4> _TSVGI_ProbeStatesRW;
 StructuredBuffer<float4> _TSVGI_ProbeStatesRO;
@@ -56,7 +61,7 @@ float4 _TSVGI_RayRotRow1;
 float4 _TSVGI_RayRotRow2;
 
 uint4  _TSVGI_BatchParams;        // x = unused, y = batchCount, z = raysPerProbe (<=64), w = lightCount
-float4 _TSVGI_BlendParams;        // x = effectiveHysteresis, y = normalBias, z = viewBias, w = relocateEnabled (0/1)
+float4 _TSVGI_BlendParams;        // x = reserved, y = normalBias, z = viewBias, w = relocateEnabled (0/1)
 
 // =============================================================================
 // Voxel Occupancy & 2-Level Coarse+Fine 3D DDA
@@ -388,7 +393,7 @@ void CSRelocateActiveProbes(uint3 id : SV_DispatchThreadID)
     if (batchIdx >= _TSVGI_BatchParams.y)
         return;
 
-    uint probeIdx = _TSVGI_ActiveProbeIndices[batchIdx];
+    uint probeIdx = _TSVGI_ActiveProbeIndices[batchIdx].Index;
     float4 pState = _TSVGI_ProbeStatesRW[probeIdx];
     float3 offset = pState.xyz;
     float age = pState.w;
@@ -492,7 +497,7 @@ void CSRayTraceProbes(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThread
     if (batchIdx >= _TSVGI_BatchParams.y || rayIdx >= numRays)
         return;
 
-    uint probeIdx = _TSVGI_ActiveProbeIndices[batchIdx];
+    uint probeIdx = _TSVGI_ActiveProbeIndices[batchIdx].Index;
     int3 probeCounts = _TSVGI_ProbeGridDim.xyz;
     int3 storageCoord = ProbeIndexToStorageCoord(probeIdx, probeCounts);
     int3 gridCoord = ToroidalMod(storageCoord - _TSVGI_ScrollOffset.xyz, probeCounts);
@@ -656,7 +661,7 @@ void CSBlendIrradianceAndRelocate(uint3 groupId : SV_GroupID, uint3 localId : SV
 
     uint numRays = _TSVGI_BatchParams.z;
     uint flatLocal = localId.y * 8u + localId.x;
-    uint probeIdx = _TSVGI_ActiveProbeIndices[batchIdx];
+    uint probeIdx = _TSVGI_ActiveProbeIndices[batchIdx].Index;
 
     if (flatLocal < numRays)
     {
@@ -726,7 +731,7 @@ void CSBlendIrradianceAndRelocate(uint3 groupId : SV_GroupID, uint3 localId : SV
 
         gs_SkipIrradiance = active ? 0u : 1u;
 
-        float baseHyst = _TSVGI_BlendParams.x;
+        float baseHyst = _TSVGI_ActiveProbeIndices[batchIdx].Retention;
         if (age < 0.8) gs_ProbeHysteresis = 0.0;        // First trace: instant real radiance (zero grey flash!)
         else if (age < 2.5) gs_ProbeHysteresis = min(baseHyst, 0.55);
         else if (age < 4.5) gs_ProbeHysteresis = min(baseHyst, 0.80);
@@ -773,21 +778,6 @@ void CSBlendIrradianceAndRelocate(uint3 groupId : SV_GroupID, uint3 localId : SV
             }
             else
             {
-                float3 newEnc = pow(max(newIrr, 0.0), 1.0 / TSVGI_IRR_GAMMA);
-                float3 encDiff = newEnc - prevEnc;
-                float maxDiff = max(abs(encDiff.r), max(abs(encDiff.g), abs(encDiff.b)));
-
-                // RTXGI perceptual firefly damping before unbiased linear-space EMA
-                if (h > 0.7 && maxDiff > 0.12 && maxDiff < 0.55)
-                {
-                    float3 dampedEnc = max(prevEnc + encDiff * 0.55, 0.0);
-                    newIrr = pow(max(dampedEnc, 0.0), TSVGI_IRR_GAMMA);
-                }
-                else if (maxDiff >= 0.55)
-                {
-                    h = min(h, 0.82);
-                }
-
                 float3 prevLin = pow(max(prevEnc, 0.0), TSVGI_IRR_GAMMA);
                 float3 blendedLin = lerp(newIrr, prevLin, h);
                 outEnc = pow(max(blendedLin, 0.0), 1.0 / TSVGI_IRR_GAMMA);
@@ -828,7 +818,7 @@ void CSBlendDistance(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThreadI
 
     uint numRays = _TSVGI_BatchParams.z;
     uint flatLocal = localId.y * 16u + localId.x;
-    uint probeIdx = _TSVGI_ActiveProbeIndices[batchIdx];
+    uint probeIdx = _TSVGI_ActiveProbeIndices[batchIdx].Index;
     float maxDist = _TSVGI_ProbeSpacing.w;
 
     if (flatLocal < numRays)
@@ -842,10 +832,10 @@ void CSBlendDistance(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThreadI
         // Note: CSBlendIrradianceAndRelocate just bumped first-trace probes from 0.25 -> 1.5 (or trapped -> -1.0)
         float age = _TSVGI_ProbeStatesRO[probeIdx].w;
         gs_SkipDist = (age < 0.8) ? 1u : 0u;
-        float baseHyst = _TSVGI_BlendParams.x;
+        float baseHyst = _TSVGI_ActiveProbeIndices[batchIdx].Retention;
         if (age <= 2.0) gs_DistHysteresis = 0.0;
         else if (age <= 4.5) gs_DistHysteresis = min(baseHyst, 0.75);
-        else gs_DistHysteresis = max(baseHyst, 0.94);
+        else gs_DistHysteresis = baseHyst;
     }
     GroupMemoryBarrierWithGroupSync();
 
