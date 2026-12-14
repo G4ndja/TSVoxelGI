@@ -11,25 +11,12 @@
 #define TSVGI_COARSE_Y 16
 #define TSVGI_COARSE_Z 48
 
-// 32x10x32 = 10,240 probes (at 2.5m default spacing = 77.5m x 22.5m x 77.5m)
-#define TSVGI_PROBE_X 32
-#define TSVGI_PROBE_Y 10
-#define TSVGI_PROBE_Z 32
-#define TSVGI_PROBE_COUNT (TSVGI_PROBE_X * TSVGI_PROBE_Y * TSVGI_PROBE_Z)
-
-// 128 probes per row x 80 rows = 10,240 probes
-#define TSVGI_PROBES_PER_ROW 128
-#define TSVGI_PROBE_ROWS 80
-
+// Probe grid dimensions (ProbeX, ProbeY, ProbeZ) and atlas layout (ProbesPerRow, ProbeRows)
+// are driven dynamically via uniforms so GI Radius (16..40m) and vertical height scale cleanly.
 #define TSVGI_IRR_INNER 6
 #define TSVGI_IRR_TILE 8
 #define TSVGI_DIST_INNER 14
 #define TSVGI_DIST_TILE 16
-
-#define TSVGI_IRR_ATLAS_W (TSVGI_PROBES_PER_ROW * TSVGI_IRR_TILE)
-#define TSVGI_IRR_ATLAS_H (TSVGI_PROBE_ROWS * TSVGI_IRR_TILE)
-#define TSVGI_DIST_ATLAS_W (TSVGI_PROBES_PER_ROW * TSVGI_DIST_TILE)
-#define TSVGI_DIST_ATLAS_H (TSVGI_PROBE_ROWS * TSVGI_DIST_TILE)
 
 // 8x2x8 spatial light cluster grid (up to 512 scene lights, 32 per 12x16x12m cell)
 #define TSVGI_CLUSTER_X 8
@@ -190,42 +177,43 @@ int3 ToroidalMod(int3 coord, int3 dims)
         m.z < 0 ? m.z + dims.z : m.z);
 }
 
-uint StorageCoordToProbeIndex(int3 sc)
+uint StorageCoordToProbeIndex(int3 sc, int3 probeCounts)
 {
-    return (uint)(sc.x + sc.z * TSVGI_PROBE_X + sc.y * (TSVGI_PROBE_X * TSVGI_PROBE_Z));
+    return (uint)(sc.x + sc.z * probeCounts.x + sc.y * (probeCounts.x * probeCounts.z));
 }
 
-int3 ProbeIndexToStorageCoord(uint idx)
+int3 ProbeIndexToStorageCoord(uint idx, int3 probeCounts)
 {
-    uint plane = TSVGI_PROBE_X * TSVGI_PROBE_Z;
+    uint px = (uint)probeCounts.x;
+    uint plane = px * (uint)probeCounts.z;
     int y = (int)(idx / plane);
     uint rem = idx - (uint)y * plane;
-    int z = (int)(rem / TSVGI_PROBE_X);
-    int x = (int)(rem - (uint)z * TSVGI_PROBE_X);
+    int z = (int)(rem / px);
+    int x = (int)(rem - (uint)z * px);
     return int3(x, y, z);
 }
 
-uint2 ProbeIndexToAtlasTile(uint probeIdx)
+uint2 ProbeIndexToAtlasTile(uint probeIdx, uint probesPerRow)
 {
-    uint ty = probeIdx / TSVGI_PROBES_PER_ROW;
-    uint tx = probeIdx - ty * TSVGI_PROBES_PER_ROW;
+    uint ty = probeIdx / probesPerRow;
+    uint tx = probeIdx - ty * probesPerRow;
     return uint2(tx, ty);
 }
 
-float2 ProbeIrradianceUV(uint probeIdx, float3 dir)
+float2 ProbeIrradianceUV(uint probeIdx, float3 dir, uint probesPerRow, float2 irrInvSize)
 {
-    uint2 tile = ProbeIndexToAtlasTile(probeIdx);
+    uint2 tile = ProbeIndexToAtlasTile(probeIdx, probesPerRow);
     float2 oct = OctEncode(normalize(dir));
     float2 texel = float2(tile * TSVGI_IRR_TILE) + 1.0 + (oct * 0.5 + 0.5) * float(TSVGI_IRR_INNER);
-    return texel * float2(1.0 / float(TSVGI_IRR_ATLAS_W), 1.0 / float(TSVGI_IRR_ATLAS_H));
+    return texel * irrInvSize;
 }
 
-float2 ProbeDistanceUV(uint probeIdx, float3 dir)
+float2 ProbeDistanceUV(uint probeIdx, float3 dir, uint probesPerRow, float2 distInvSize)
 {
-    uint2 tile = ProbeIndexToAtlasTile(probeIdx);
+    uint2 tile = ProbeIndexToAtlasTile(probeIdx, probesPerRow);
     float2 oct = OctEncode(normalize(dir));
     float2 texel = float2(tile * TSVGI_DIST_TILE) + 1.0 + (oct * 0.5 + 0.5) * float(TSVGI_DIST_INNER);
-    return texel * float2(1.0 / float(TSVGI_DIST_ATLAS_W), 1.0 / float(TSVGI_DIST_ATLAS_H));
+    return texel * distInvSize;
 }
 
 float3 EvalAnalyticalAmbient(float3 N, float3 skyCol, float3 eqCol, float3 gndCol)
@@ -241,25 +229,22 @@ float3 EvalAnalyticalAmbient(float3 N, float3 skyCol, float3 eqCol, float3 gndCo
 //   0.25   : freshly scrolled, waiting for first trace (skipped -> zero pop-in!)
 //   >= 1.0 : traced valid probe (smoothly fades weight in on first trace, full at >= 1.5)
 // -----------------------------------------------------------------------------
-float3 DDGISampleIrradiance(
+float3 DDGISampleIrradianceBiased(
     float3 worldPos,
+    float3 biasedPos,
     float3 N,
-    float3 V,
     float3 probeOrigin,
     float3 probeSpacing,
     int3 scrollOffset,
-    float normalBias,
-    float viewBias,
+    int3 probeCounts,
+    uint probesPerRow,
+    float4 atlasInvSize,
     Texture2D<float4> irrAtlas,
     Texture2D<float2> distAtlas,
     SamplerState linearClamp,
     StructuredBuffer<float4> probeStates,
     out float validConfidence)
 {
-    float3 surfaceBias = N * normalBias + V * viewBias;
-    float3 biasedPos = worldPos + surfaceBias;
-
-    int3 probeCounts = int3(TSVGI_PROBE_X, TSVGI_PROBE_Y, TSVGI_PROBE_Z);
     float3 relPos = (biasedPos - probeOrigin) / probeSpacing;
     int3 baseCoord = clamp(int3(floor(relPos)), int3(0, 0, 0), probeCounts - 2);
     float3 alpha = saturate(relPos - float3(baseCoord));
@@ -275,15 +260,19 @@ float3 DDGISampleIrradiance(
         int3 gridCoord = baseCoord + offset;
 
         int3 storageCoord = ToroidalMod(gridCoord + scrollOffset, probeCounts);
-        uint probeIdx = StorageCoordToProbeIndex(storageCoord);
-
-        float4 pState = probeStates[probeIdx];
-        if (pState.w < 0.8)
-            continue;
+        uint probeIdx = StorageCoordToProbeIndex(storageCoord, probeCounts);
 
         float3 tri = lerp(1.0 - alpha, alpha, float3(offset));
         float trilinearWeight = max(0.001, tri.x * tri.y * tri.z);
-        readySum += trilinearWeight;
+
+        float4 pState = probeStates[probeIdx];
+        // Traced probes are either active (>= 0.8) or confirmed solid-rock trapped (< 0.0).
+        // Only genuinely untraced freshly-scrolled probes in [0.0, 0.8) fade back to vanilla ambient.
+        if (pState.w >= 0.8 || pState.w < 0.0)
+            readySum += trilinearWeight;
+
+        if (pState.w < 0.8)
+            continue;
 
         float3 probePos = probeOrigin + float3(gridCoord) * probeSpacing + pState.xyz;
 
@@ -297,7 +286,7 @@ float3 DDGISampleIrradiance(
         float distToProbe = length(biasedToProbe);
         float3 dirFromProbe = -biasedToProbe * rcp(max(distToProbe, 1e-5));
 
-        float2 distMoments = distAtlas.SampleLevel(linearClamp, ProbeDistanceUV(probeIdx, dirFromProbe), 0).rg;
+        float2 distMoments = distAtlas.SampleLevel(linearClamp, ProbeDistanceUV(probeIdx, dirFromProbe, probesPerRow, atlasInvSize.zw), 0).rg;
         float chebyshev = 1.0;
         if (distToProbe > distMoments.x)
         {
@@ -307,7 +296,7 @@ float3 DDGISampleIrradiance(
             chebyshev = variance / (variance + diff * diff);
             chebyshev = max(chebyshev * chebyshev * chebyshev, 0.0);
         }
-        weight *= max(0.05, chebyshev);
+        weight *= max(0.0, chebyshev);
 
         weight = max(1e-6, weight);
         const float crushThreshold = 0.2;
@@ -316,7 +305,7 @@ float3 DDGISampleIrradiance(
 
         weight *= trilinearWeight;
 
-        float3 irr = irrAtlas.SampleLevel(linearClamp, ProbeIrradianceUV(probeIdx, N), 0).rgb;
+        float3 irr = irrAtlas.SampleLevel(linearClamp, ProbeIrradianceUV(probeIdx, N, probesPerRow, atlasInvSize.xy), 0).rgb;
         irr = pow(max(irr, 0.0), TSVGI_IRR_GAMMA * 0.5);
 
         sumIrr += irr * weight;
@@ -324,11 +313,41 @@ float3 DDGISampleIrradiance(
     }
 
     validConfidence = saturate(readySum * 2.0);
-    if (sumWeight <= 1e-5)
+    if (sumWeight <= 1e-6)
         return float3(0.0, 0.0, 0.0);
 
     float3 result = sumIrr * rcp(sumWeight);
-    return result * result;
+    result *= result;
+    return result * smoothstep(0.0, 0.0035, sumWeight);
+}
+
+float3 DDGISampleIrradiance(
+    float3 worldPos,
+    float3 N,
+    float3 V,
+    float3 probeOrigin,
+    float3 probeSpacing,
+    int3 scrollOffset,
+    int3 probeCounts,
+    uint probesPerRow,
+    float4 atlasInvSize,
+    float normalBias,
+    float viewBias,
+    Texture2D<float4> irrAtlas,
+    Texture2D<float2> distAtlas,
+    SamplerState linearClamp,
+    StructuredBuffer<float4> probeStates,
+    out float validConfidence)
+{
+    float effNormalBias = min(normalBias, max(0.56, probeSpacing.x * 0.55));
+    float effViewBias = min(viewBias, probeSpacing.x * 0.35);
+    float3 biasedPos = worldPos + N * effNormalBias + V * effViewBias;
+    return DDGISampleIrradianceBiased(
+        worldPos, biasedPos, N,
+        probeOrigin, probeSpacing, scrollOffset,
+        probeCounts, probesPerRow, atlasInvSize,
+        irrAtlas, distAtlas, linearClamp,
+        probeStates, validConfidence);
 }
 
 #endif

@@ -30,6 +30,7 @@ namespace TSVoxelGIprototipe
         private UIContainerContent _dockContent;
         private bool _lastRussian;
         private bool _pendingToggle;
+        private float _nextMountAttemptTime;
         private bool _disposed;
 
         public DockButtonHost(Action onToggle, Func<bool> isRussian, ManualLogSource log)
@@ -70,6 +71,9 @@ namespace TSVoxelGIprototipe
                 }
                 return;
             }
+
+            if (Time.unscaledTime < _nextMountAttemptTime)
+                return;
 
             Mount(gui);
         }
@@ -120,6 +124,11 @@ namespace TSVoxelGIprototipe
             {
                 _log?.LogWarning($"Could not mount right-side dock button: {ex.Message}");
                 Unmount();
+            }
+            finally
+            {
+                if (_dockTriggerRoot == null)
+                    _nextMountAttemptTime = Time.unscaledTime + 1.0f;
             }
         }
 
@@ -207,7 +216,7 @@ namespace TSVoxelGIprototipe
             }
 
             _iconTexture.SetPixels32(pixels);
-            _iconTexture.Apply(false, false);
+            _iconTexture.Apply(false, true);
 
             _iconSprite = Sprite.Create(_iconTexture, new Rect(0, 0, size, size), new Vector2(0.5f, 0.5f), 100f);
             _iconSprite.hideFlags = HideFlags.DontUnloadUnusedAsset;

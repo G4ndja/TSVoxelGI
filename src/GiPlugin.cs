@@ -1,6 +1,7 @@
 using System;
 using BepInEx;
 using BepInEx.Configuration;
+using HarmonyLib;
 using TMPro;
 using UnityEngine;
 using UnityEngine.EventSystems;
@@ -18,12 +19,15 @@ namespace TSVoxelGIprototipe
     {
         public const string PluginGuid = "com.g4ndja.tsvoxelgiprototipe";
         public const string PluginName = "TSVoxelGIprototipe";
-        public const string PluginVersion = "0.3.0";
+        public const string PluginVersion = "0.4.5";
 
         private const float ConfigSaveDebounceSeconds = 0.4f;
+        private static readonly Func<bool> IsNativeInputFieldActive = ResolveInputFieldActiveGetter();
 
         private ConfigEntry<KeyCode> _toggleKey;
         private ConfigEntry<bool> _migratedFromF6;
+        private ConfigEntry<bool> _migratedVoxelBiasV2;
+        private ConfigEntry<bool> _migratedProbeSpacingSub2m;
         private ConfigEntry<string> _cfgLanguage;
         private ConfigEntry<float> _cfgWindowX;
         private ConfigEntry<float> _cfgWindowY;
@@ -38,6 +42,7 @@ namespace TSVoxelGIprototipe
         private ConfigEntry<float> _cfgNormalBias;
         private ConfigEntry<float> _cfgViewBias;
         private ConfigEntry<float> _cfgProbeSpacing;
+        private ConfigEntry<int> _cfgGiRadius;
         private ConfigEntry<int> _cfgProbesPerFrame;
         private ConfigEntry<int> _cfgRaysPerProbe;
         private ConfigEntry<bool> _cfgProbeRelocation;
@@ -99,10 +104,30 @@ namespace TSVoxelGIprototipe
             _cfgTorchBounce = Config.Bind("GI", "TorchBounce", 1.50f, new ConfigDescription("Point/spot light (torches & TSDynamicLights) bounce intensity.", new AcceptableValueRange<float>(0f, 3f)));
             _cfgMultiBounce = Config.Bind("GI", "MultiBounce", 0.72f, new ConfigDescription("Recursive multi-bounce feedback factor.", new AcceptableValueRange<float>(0f, 0.90f)));
 
-            _cfgHysteresis = Config.Bind("DDGI", "Hysteresis", 0.94f, new ConfigDescription("Time-normalized temporal stability factor for probes.", new AcceptableValueRange<float>(0.60f, 0.97f)));
-            _cfgNormalBias = Config.Bind("DDGI", "NormalBias", 0.25f, new ConfigDescription("Surface normal bias to prevent self-shadowing leaks.", new AcceptableValueRange<float>(0.05f, 0.60f)));
-            _cfgViewBias = Config.Bind("DDGI", "ViewBias", 0.12f, new ConfigDescription("Camera view bias for grazing surfaces.", new AcceptableValueRange<float>(0f, 0.40f)));
-            _cfgProbeSpacing = Config.Bind("DDGI", "ProbeSpacing", 2.5f, new ConfigDescription("Distance between adjacent probes in meters (2.5m covers 77.5x22.5x77.5m).", new AcceptableValueList<float>(2.0f, 2.5f, 3.0f)));
+            _cfgHysteresis = Config.Bind("DDGI", "Hysteresis", 0.97f, new ConfigDescription("Time-normalized temporal stability factor for probes.", new AcceptableValueRange<float>(0.60f, 0.97f)));
+            _cfgNormalBias = Config.Bind("DDGI", "NormalBias", 0.55f, new ConfigDescription("Voxel-scale surface normal bias (>0.5m voxel size) to prevent diamond Chebyshev self-shadowing.", new AcceptableValueRange<float>(0.05f, 1.00f)));
+            _cfgViewBias = Config.Bind("DDGI", "ViewBias", 0.05f, new ConfigDescription("Camera view-ray bias (kept low for top-down isometric views to preserve roof/canopy shadows).", new AcceptableValueRange<float>(0f, 0.80f)));
+            _migratedVoxelBiasV2 = Config.Bind("DDGI", "MigratedVoxelBiasDefaultsV2", false, "Internal one-time migration upgrading legacy 0.25/0.12 and interim 0.60/0.40 biases + 0.94 stability to 0.55/0.05 and 0.97.");
+            if (!_migratedVoxelBiasV2.Value)
+            {
+                if (Mathf.Abs(_cfgNormalBias.Value - 0.25f) < 0.01f || Mathf.Abs(_cfgNormalBias.Value - 0.60f) < 0.01f)
+                    _cfgNormalBias.Value = 0.55f;
+                if (Mathf.Abs(_cfgViewBias.Value - 0.12f) < 0.01f || Mathf.Abs(_cfgViewBias.Value - 0.40f) < 0.01f)
+                    _cfgViewBias.Value = 0.05f;
+                if (Mathf.Abs(_cfgHysteresis.Value - 0.94f) < 0.01f)
+                    _cfgHysteresis.Value = 0.97f;
+                _migratedVoxelBiasV2.Value = true;
+            }
+            // Put 2.0f first in AcceptableValueList so BepInEx's internal Clamp() upgrades legacy 2.5f/3.0f configs to 2.0f
+            _cfgProbeSpacing = Config.Bind("DDGI", "ProbeSpacing", 2.0f, new ConfigDescription("Distance between adjacent probes in meters (1.0m = 31x9x31m crisp, 1.5m = 46.5x13.5x46.5m, 2.0m = 62x18x62m wide).", new AcceptableValueList<float>(2.0f, 1.5f, 1.0f)));
+            _migratedProbeSpacingSub2m = Config.Bind("DDGI", "MigratedProbeSpacingSub2m", false, "Internal one-time migration replacing legacy 2.5m/3.0m spacing with 2.0m default.");
+            if (!_migratedProbeSpacingSub2m.Value)
+            {
+                if (_cfgProbeSpacing.Value > 2.01f)
+                    _cfgProbeSpacing.Value = 2.0f;
+                _migratedProbeSpacingSub2m.Value = true;
+            }
+            _cfgGiRadius = Config.Bind("DDGI", "GiRadius", 32, new ConfigDescription("Horizontal GI coverage radius in meters around camera focus (snapped to 4m steps: 16..40m; max 32m at 1.0m spacing).", new AcceptableValueRange<int>(16, 40)));
             _cfgProbesPerFrame = Config.Bind("DDGI", "ProbesPerFrame", 384, new ConfigDescription("Round-robin probe updates per frame.", new AcceptableValueList<int>(192, 384, 768)));
             _cfgRaysPerProbe = Config.Bind("DDGI", "RaysPerProbe", 48, new ConfigDescription("Spherical Fibonacci rays traced per updated probe.", new AcceptableValueList<int>(32, 48, 64)));
             _cfgProbeRelocation = Config.Bind("DDGI", "ProbeRelocation", true, "Nudge probes trapped inside solid geometry into open air.");
@@ -124,9 +149,10 @@ namespace TSVoxelGIprototipe
             _state.MultiBounce = Mathf.Clamp(_cfgMultiBounce.Value, 0f, 0.90f);
 
             _state.Hysteresis = Mathf.Clamp(_cfgHysteresis.Value, 0.60f, 0.97f);
-            _state.NormalBias = Mathf.Clamp(_cfgNormalBias.Value, 0.05f, 0.60f);
-            _state.ViewBias = Mathf.Clamp(_cfgViewBias.Value, 0f, 0.40f);
-            _state.ProbeSpacing = Mathf.Clamp(_cfgProbeSpacing.Value, 2.0f, 3.0f);
+            _state.NormalBias = Mathf.Clamp(_cfgNormalBias.Value, 0.05f, 1.00f);
+            _state.ViewBias = Mathf.Clamp(_cfgViewBias.Value, 0f, 0.80f);
+            _state.ProbeSpacing = Mathf.Clamp(_cfgProbeSpacing.Value, 1.0f, 2.0f);
+            _state.GiRadius = GiState.SnapRadius(_cfgGiRadius.Value, _state.ProbeSpacing);
             _state.ProbesPerFrame = Mathf.Clamp(_cfgProbesPerFrame.Value, 64, 768);
             _state.RaysPerProbe = Mathf.Clamp(_cfgRaysPerProbe.Value, 16, 64);
             _state.ProbeRelocation = _cfgProbeRelocation.Value;
@@ -154,6 +180,7 @@ namespace TSVoxelGIprototipe
                 _cfgNormalBias.Value = _state.NormalBias;
                 _cfgViewBias.Value = _state.ViewBias;
                 _cfgProbeSpacing.Value = _state.ProbeSpacing;
+                _cfgGiRadius.Value = GiState.SnapRadius(_state.GiRadius, _state.ProbeSpacing);
                 _cfgProbesPerFrame.Value = _state.ProbesPerFrame;
                 _cfgRaysPerProbe.Value = _state.RaysPerProbe;
                 _cfgProbeRelocation.Value = _state.ProbeRelocation;
@@ -217,10 +244,31 @@ namespace TSVoxelGIprototipe
             ToggleWindow();
         }
 
+        private static Func<bool> ResolveInputFieldActiveGetter()
+        {
+            try
+            {
+                var type = AccessTools.TypeByName("TaleSpire.Ui.InputFieldManager") ?? AccessTools.TypeByName("InputFieldManager");
+                var method = type != null ? AccessTools.Method(type, "IsInputFieldActive", Type.EmptyTypes) : null;
+                if (method != null && method.IsStatic && method.ReturnType == typeof(bool))
+                    return (Func<bool>)Delegate.CreateDelegate(typeof(Func<bool>), method);
+            }
+            catch
+            {
+                // Fallback to EventSystem check below
+            }
+            return null;
+        }
+
         private static bool IsTypingInUi()
         {
             if (GUIUtility.keyboardControl != 0)
                 return true;
+            if (IsNativeInputFieldActive != null)
+            {
+                try { if (IsNativeInputFieldActive()) return true; }
+                catch { }
+            }
             var es = EventSystem.current;
             if (es == null || es.currentSelectedGameObject == null)
                 return false;
@@ -235,6 +283,22 @@ namespace TSVoxelGIprototipe
         {
             if (_window != null && _window.IsOpen)
                 _window.Draw();
+        }
+
+        private void OnApplicationFocus(bool hasFocus)
+        {
+            if (!hasFocus && _state != null)
+                _state.HoldBefore = false;
+        }
+
+        private void OnDisable()
+        {
+            if (_state != null)
+                _state.HoldBefore = false;
+            if (_window != null)
+                _window.IsOpen = false;
+            useGUILayout = false;
+            _renderer?.DetachCamera();
         }
 
         private void OnDestroy()

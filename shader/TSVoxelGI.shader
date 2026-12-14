@@ -177,6 +177,7 @@ Shader "Hidden/TSVoxelGI/Pipeline"
             sampler2D _CameraGBufferTexture0;
             sampler2D _CameraGBufferTexture2;
             sampler2D _TSVGI_SceneCopy;
+            sampler2D _TSVGI_GBufferAmbientCopy;
 
             Texture2D<float4> _TSVGI_IrradianceAtlas;
             Texture2D<float2> _TSVGI_DistanceAtlas;
@@ -190,6 +191,9 @@ Shader "Hidden/TSVoxelGI/Pipeline"
             float4 _TSVGI_GridOriginSize;
             float4 _TSVGI_ProbeOrigin;
             float4 _TSVGI_ProbeSpacing;
+            float4 _TSVGI_ProbeGridDim;    // xyz = (probeX, probeY, probeZ), w = probeCount
+            float4 _TSVGI_AtlasLayout;     // x = probesPerRow, y = probeRows
+            float4 _TSVGI_AtlasInvSize;    // xy = 1 / irrAtlasSize, zw = 1 / distAtlasSize
             float4 _TSVGI_ScrollOffset;
 
             float4 _TSVGI_VanillaSky;
@@ -197,7 +201,46 @@ Shader "Hidden/TSVoxelGI/Pipeline"
             float4 _TSVGI_VanillaGround;
 
             float4 _TSVGI_CompositeParams; // x = giIntensity, y = ambientReplace, z = normalBias, w = viewBias
-            float4 _TSVGI_DebugParams;     // x = debugMode (0=Final,1=GIOnly,2=Voxels,3=Before)
+            float4 _TSVGI_DebugParams;     // x = debugMode (0=Final,1=GIOnly,2=Voxels,3=Before), y = hasExactGBufferAmbient
+
+            float3 SampleExactVanillaAmbient(float2 uv, float3 N, float3 albedo, float ao, float3 sceneRgb)
+            {
+                float3 estAmb = EvalAnalyticalAmbient(N, _TSVGI_VanillaSky.rgb, _TSVGI_VanillaEquator.rgb, _TSVGI_VanillaGround.rgb);
+                float3 fallbackAmb = estAmb * albedo * ao;
+                if (_TSVGI_DebugParams.y < 0.5)
+                    return min(fallbackAmb, sceneRgb);
+
+                float4 gbufAmb = tex2D(_TSVGI_GBufferAmbientCopy, uv);
+                float3 gbuf3 = max(gbufAmb.rgb, 0.0);
+                // Track PPv2 AmbientOnly SSAO if applied at BeforeLighting (after BeforeReflections capture)
+                float ssaoFactor = (gbufAmb.a > 1e-4) ? saturate(ao * rcp(gbufAmb.a)) : 1.0;
+                gbuf3 *= ssaoFactor;
+
+                // Cap only against self-emission (flames, glowing pods, selection rings) so non-emissive
+                // surfaces subtract pure GBuffer3 diffuse ambient without touching self-emission.
+                float ambScale = 1.35 * max(_TSVGI_VanillaSky.w, 1.0);
+                float3 emissiveGuard = max(estAmb * ambScale, float3(0.04, 0.04, 0.04)) * max(albedo, 0.02) * max(ao, 0.05);
+                return min(min(gbuf3, emissiveGuard), sceneRgb);
+            }
+
+            float3 ExtractDirectLighting(float3 sceneRgb, float3 ambSub)
+            {
+                const float3 kLuma = float3(0.2126, 0.7152, 0.0722);
+                float3 directChrom = max(0.0, sceneRgb - ambSub);
+
+                float lScene = dot(sceneRgb, kLuma);
+                float lAmb = dot(ambSub, kLuma);
+                float lDirect = max(0.0, lScene - lAmb);
+                float3 directHuePres = sceneRgb * (lDirect * rcp(max(lScene, 1e-5)));
+
+                // Keep full chromatic subtraction in unlit shadows (lDirect == 0 -> removes 100% of cyan shadow cast)
+                // while preserving authored golden-amber candle/torch hue where warm direct light (R > G) is present.
+                float directPresence = smoothstep(0.05, 0.60, lDirect * rcp(max(lAmb, 1e-4)));
+                float warmSkew = saturate((directChrom.r - directChrom.g * 1.15) * 1.6 * rcp(max(directChrom.r, 1e-4)));
+                float preserveHue = directPresence * warmSkew * 0.94;
+
+                return lerp(directChrom, directHuePres, preserveHue);
+            }
 
             struct v2f
             {
@@ -229,6 +272,123 @@ Shader "Hidden/TSVoxelGI/Pipeline"
                 #endif
                 float4 worldH = mul(_TSVGI_InvViewProj, float4(ndc, rawDepth, 1.0));
                 return worldH.xyz * rcp(worldH.w);
+            }
+
+            bool IsSolidCellComp(int3 c)
+            {
+                if (!IsCellInBounds(c))
+                    return false;
+                uint f = VoxelFlatIndex(c);
+                return (_TSVGI_VoxelBits[f >> 5] & (1u << (f & 31u))) != 0u;
+            }
+
+            // Forward-only C^0-continuous voxel surface slide:
+            // - Never inspects any voxel behind worldPos (100% immune to hollow sand tiles, boulders, or thin walls).
+            // - Early-outs immediately whenever worldPos -> biasedPos stays in open air (99.5% of pixels).
+            // - Smoothly glides along solid ground/wall faces (lift = min(penetration, 0.06*v), 0 at entry!)
+            //   when downward/inward normals (e.g. pumpkin undersides) push biasedPos into a solid obstacle.
+            float3 ComputeSafeBiasedPos(float3 worldPos, float3 N, float3 V, float normalBias, float viewBias, float spacing)
+            {
+                float effNormalBias = min(normalBias, max(0.56, spacing * 0.55));
+                float effViewBias = min(viewBias, spacing * 0.35);
+                float3 rawBias = N * effNormalBias + V * effViewBias;
+                float3 biasedPos = worldPos + rawBias;
+
+                float voxelSize = _TSVGI_GridOriginSize.w;
+                float invV = rcp(voxelSize);
+                float3 g0 = _TSVGI_GridOriginSize.xyz;
+                float maxLift = 0.06 * voxelSize;
+
+                int3 wCell = int3(floor((worldPos - g0) * invV));
+                int3 bCell = int3(floor((biasedPos - g0) * invV));
+                bool bSolid = IsSolidCellComp(bCell);
+
+                int3 span = abs(bCell - wCell);
+                if (!bSolid && max(span.x, max(span.y, span.z)) <= 1)
+                    return biasedPos;
+
+                // 1. Forward Y slide (only tests cells strictly between wCell.y and bCell.y)
+                if (bCell.y < wCell.y)
+                {
+                    int solidY = (span.y >= 2 && IsSolidCellComp(int3(bCell.x, wCell.y - 1, bCell.z))) ? (wCell.y - 1) : bCell.y;
+                    int openY = solidY + 1;
+                    if (openY <= wCell.y && IsSolidCellComp(int3(bCell.x, solidY, bCell.z)) && !IsSolidCellComp(int3(bCell.x, openY, bCell.z)))
+                    {
+                        float planeY = g0.y + float(openY) * voxelSize;
+                        float pen = max(0.0, planeY - biasedPos.y);
+                        biasedPos.y = planeY + min(pen, maxLift);
+                        bCell.y = openY;
+                    }
+                }
+                else if (bCell.y > wCell.y)
+                {
+                    int solidY = (span.y >= 2 && IsSolidCellComp(int3(bCell.x, wCell.y + 1, bCell.z))) ? (wCell.y + 1) : bCell.y;
+                    int openY = solidY - 1;
+                    if (openY >= wCell.y && IsSolidCellComp(int3(bCell.x, solidY, bCell.z)) && !IsSolidCellComp(int3(bCell.x, openY, bCell.z)))
+                    {
+                        float planeY = g0.y + float(solidY) * voxelSize;
+                        float pen = max(0.0, biasedPos.y - planeY);
+                        biasedPos.y = planeY - min(pen, maxLift);
+                        bCell.y = openY;
+                    }
+                }
+
+                if (!IsSolidCellComp(bCell) && max(span.x, span.z) <= 1)
+                    return biasedPos;
+
+                // 2. Forward X slide
+                if (bCell.x < wCell.x)
+                {
+                    int solidX = (span.x >= 2 && IsSolidCellComp(int3(wCell.x - 1, bCell.y, bCell.z))) ? (wCell.x - 1) : bCell.x;
+                    int openX = solidX + 1;
+                    if (openX <= wCell.x && IsSolidCellComp(int3(solidX, bCell.y, bCell.z)) && !IsSolidCellComp(int3(openX, bCell.y, bCell.z)))
+                    {
+                        float planeX = g0.x + float(openX) * voxelSize;
+                        float pen = max(0.0, planeX - biasedPos.x);
+                        biasedPos.x = planeX + min(pen, maxLift);
+                        bCell.x = openX;
+                    }
+                }
+                else if (bCell.x > wCell.x)
+                {
+                    int solidX = (span.x >= 2 && IsSolidCellComp(int3(wCell.x + 1, bCell.y, bCell.z))) ? (wCell.x + 1) : bCell.x;
+                    int openX = solidX - 1;
+                    if (openX >= wCell.x && IsSolidCellComp(int3(solidX, bCell.y, bCell.z)) && !IsSolidCellComp(int3(openX, bCell.y, bCell.z)))
+                    {
+                        float planeX = g0.x + float(solidX) * voxelSize;
+                        float pen = max(0.0, biasedPos.x - planeX);
+                        biasedPos.x = planeX - min(pen, maxLift);
+                        bCell.x = openX;
+                    }
+                }
+
+                // 3. Forward Z slide
+                if (bCell.z < wCell.z)
+                {
+                    int solidZ = (span.z >= 2 && IsSolidCellComp(int3(bCell.x, bCell.y, wCell.z - 1))) ? (wCell.z - 1) : bCell.z;
+                    int openZ = solidZ + 1;
+                    if (openZ <= wCell.z && IsSolidCellComp(int3(bCell.x, bCell.y, solidZ)) && !IsSolidCellComp(int3(bCell.x, bCell.y, openZ)))
+                    {
+                        float planeZ = g0.z + float(openZ) * voxelSize;
+                        float pen = max(0.0, planeZ - biasedPos.z);
+                        biasedPos.z = planeZ + min(pen, maxLift);
+                        bCell.z = openZ;
+                    }
+                }
+                else if (bCell.z > wCell.z)
+                {
+                    int solidZ = (span.z >= 2 && IsSolidCellComp(int3(bCell.x, bCell.y, wCell.z + 1))) ? (wCell.z + 1) : bCell.z;
+                    int openZ = solidZ - 1;
+                    if (openZ >= wCell.z && IsSolidCellComp(int3(bCell.x, bCell.y, solidZ)) && !IsSolidCellComp(int3(bCell.x, bCell.y, openZ)))
+                    {
+                        float planeZ = g0.z + float(solidZ) * voxelSize;
+                        float pen = max(0.0, biasedPos.z - planeZ);
+                        biasedPos.z = planeZ - min(pen, maxLift);
+                        bCell.z = openZ;
+                    }
+                }
+
+                return biasedPos;
             }
 
             float4 CompFrag(v2f i) : SV_Target
@@ -289,24 +449,30 @@ Shader "Hidden/TSVoxelGI/Pipeline"
                     return float4(sceneSample.rgb * 0.25 + float3(0.25, 0.03, 0.03) + edge * 0.5, sceneSample.a);
                 }
 
-                // Smooth wide fade near probe volume borders (4.0 * spacing = ~10m smoothstep feather, zero hard edge!)
+                // Anisotropic smooth fade near probe volume borders:
+                int3 probeCounts = int3(round(_TSVGI_ProbeGridDim.xyz));
+                uint probesPerRow = (uint)max(1.0, round(_TSVGI_AtlasLayout.x));
                 float3 volMin = _TSVGI_ProbeOrigin.xyz;
-                float3 volExtent = float3(TSVGI_PROBE_X - 1, TSVGI_PROBE_Y - 1, TSVGI_PROBE_Z - 1) * _TSVGI_ProbeSpacing.xyz;
+                float3 volExtent = float3(probeCounts - 1) * _TSVGI_ProbeSpacing.xyz;
                 float3 volMax = volMin + volExtent;
                 float3 distInside = min(worldPos - volMin, volMax - worldPos);
-                float minDistInside = min(distInside.x, min(distInside.y, distInside.z));
-                float fadeDist = max(_TSVGI_ProbeSpacing.x * 4.0, 2.0);
-                float edgeFade = smoothstep(0.0, fadeDist, minDistInside);
+                float3 fadeDist = max(_TSVGI_ProbeSpacing.xyz * float3(3.5, 1.5, 3.5), float3(2.0, 1.5, 2.0));
+                float3 axisFade = smoothstep(float3(0.0, 0.0, 0.0), fadeDist, distInside);
+                float edgeFade = min(axisFade.x, min(axisFade.y, axisFade.z));
                 if (edgeFade <= 1e-4 && debugMode == 0)
                     return sceneSample;
 
                 float3 V = normalize(_WorldSpaceCameraPos - worldPos);
+                float3 safeBiasedPos = ComputeSafeBiasedPos(
+                    worldPos, N, V,
+                    _TSVGI_CompositeParams.z, _TSVGI_CompositeParams.w,
+                    _TSVGI_ProbeSpacing.x);
                 int3 scrollInt = int3(round(_TSVGI_ScrollOffset.xyz));
                 float probeReadyConf;
-                float3 giIrr = DDGISampleIrradiance(
-                    worldPos, N, V,
+                float3 giIrr = DDGISampleIrradianceBiased(
+                    worldPos, safeBiasedPos, N,
                     _TSVGI_ProbeOrigin.xyz, _TSVGI_ProbeSpacing.xyz, scrollInt,
-                    _TSVGI_CompositeParams.z, _TSVGI_CompositeParams.w,
+                    probeCounts, probesPerRow, _TSVGI_AtlasInvSize,
                     _TSVGI_IrradianceAtlas, _TSVGI_DistanceAtlas, sampler_TSVGI_IrradianceAtlas,
                     _TSVGI_ProbeStates, probeReadyConf);
 
@@ -316,8 +482,8 @@ Shader "Hidden/TSVoxelGI/Pipeline"
                 if (debugMode == 1)
                     return float4(giIrr * _TSVGI_CompositeParams.x * effFade, sceneSample.a);
 
-                float3 vanillaAmb = EvalAnalyticalAmbient(N, _TSVGI_VanillaSky.rgb, _TSVGI_VanillaEquator.rgb, _TSVGI_VanillaGround.rgb);
-                float3 directEst = max(0.0, sceneSample.rgb - vanillaAmb * albedo * ao * (_TSVGI_CompositeParams.y * effFade));
+                float3 exactVanillaAmb = SampleExactVanillaAmbient(i.uv, N, albedo, ao, sceneSample.rgb);
+                float3 directEst = ExtractDirectLighting(sceneSample.rgb, exactVanillaAmb * (_TSVGI_CompositeParams.y * effFade));
                 float3 giContrib = giIrr * albedo * ao * (_TSVGI_CompositeParams.x * effFade);
 
                 return float4(directEst + giContrib, sceneSample.a);
@@ -345,8 +511,10 @@ Shader "Hidden/TSVoxelGI/Pipeline"
 
             UNITY_DECLARE_DEPTH_TEXTURE(_CameraDepthTexture);
             sampler2D _CameraGBufferTexture0;
+            sampler2D _CameraGBufferTexture1;
             sampler2D _CameraGBufferTexture2;
             sampler2D _TSVGI_SceneCopy;
+            sampler2D _TSVGI_GBufferAmbientCopy;
 
             StructuredBuffer<uint> _TSVGI_VoxelBits;
             RWStructuredBuffer<uint> _TSVGI_VoxelAlbedoUAV : register(u1);
@@ -358,6 +526,41 @@ Shader "Hidden/TSVoxelGI/Pipeline"
             float4 _TSVGI_VanillaEquator;
             float4 _TSVGI_VanillaGround;
             float4 _TSVGI_FeedbackParams; // xy = sub-pixel uv jitter offset, z = currentTick (1..255), w = unused
+            float4 _TSVGI_DebugParams;    // y = hasExactGBufferAmbient
+
+            float3 SampleExactVanillaAmbientFb(float2 uv, float3 N, float3 albedo, float ao, float3 sceneRgb)
+            {
+                float3 estAmb = EvalAnalyticalAmbient(N, _TSVGI_VanillaSky.rgb, _TSVGI_VanillaEquator.rgb, _TSVGI_VanillaGround.rgb);
+                float3 fallbackAmb = estAmb * albedo * ao;
+                if (_TSVGI_DebugParams.y < 0.5)
+                    return min(fallbackAmb, sceneRgb);
+
+                float4 gbufAmb = tex2D(_TSVGI_GBufferAmbientCopy, uv);
+                float3 gbuf3 = max(gbufAmb.rgb, 0.0);
+                float ssaoFactor = (gbufAmb.a > 1e-4) ? saturate(ao * rcp(gbufAmb.a)) : 1.0;
+                gbuf3 *= ssaoFactor;
+
+                float ambScale = 1.35 * max(_TSVGI_VanillaSky.w, 1.0);
+                float3 emissiveGuard = max(estAmb * ambScale, float3(0.04, 0.04, 0.04)) * max(albedo, 0.02) * max(ao, 0.05);
+                return min(min(gbuf3, emissiveGuard), sceneRgb);
+            }
+
+            float3 ExtractDirectLightingFb(float3 sceneRgb, float3 ambSub)
+            {
+                const float3 kLuma = float3(0.2126, 0.7152, 0.0722);
+                float3 directChrom = max(0.0, sceneRgb - ambSub);
+
+                float lScene = dot(sceneRgb, kLuma);
+                float lAmb = dot(ambSub, kLuma);
+                float lDirect = max(0.0, lScene - lAmb);
+                float3 directHuePres = sceneRgb * (lDirect * rcp(max(lScene, 1e-5)));
+
+                float directPresence = smoothstep(0.05, 0.60, lDirect * rcp(max(lAmb, 1e-4)));
+                float warmSkew = saturate((directChrom.r - directChrom.g * 1.15) * 1.6 * rcp(max(directChrom.r, 1e-4)));
+                float preserveHue = directPresence * warmSkew * 0.94;
+
+                return lerp(directChrom, directHuePres, preserveHue);
+            }
 
             struct v2f
             {
@@ -432,6 +635,7 @@ Shader "Hidden/TSVoxelGI/Pipeline"
                 float3 worldPos = worldH.xyz * rcp(worldH.w);
 
                 float4 gb0 = tex2D(_CameraGBufferTexture0, sampleUv);
+                float4 gb1 = tex2D(_CameraGBufferTexture1, sampleUv);
                 float4 gb2 = tex2D(_CameraGBufferTexture2, sampleUv);
                 float3 N = gb2.rgb * 2.0 - 1.0;
                 float nLen = length(N);
@@ -440,8 +644,8 @@ Shader "Hidden/TSVoxelGI/Pipeline"
 
                 float3 albedo = gb0.rgb;
                 float3 sceneCol = tex2D(_TSVGI_SceneCopy, sampleUv).rgb;
-                float3 vanillaAmb = EvalAnalyticalAmbient(N, _TSVGI_VanillaSky.rgb, _TSVGI_VanillaEquator.rgb, _TSVGI_VanillaGround.rgb);
-                float3 directRad = max(0.0, sceneCol - vanillaAmb * albedo * gb0.a);
+                float3 exactVanillaAmb = SampleExactVanillaAmbientFb(sampleUv, N, albedo, gb0.a, sceneCol);
+                float3 directRad = ExtractDirectLightingFb(sceneCol, exactVanillaAmb);
 
                 float voxelSize = _TSVGI_GridOriginSize.w;
                 int3 cell;
@@ -453,13 +657,13 @@ Shader "Hidden/TSVoxelGI/Pipeline"
                 if (!foundSolid && max(directRad.r, max(directRad.g, directRad.b)) > 1.0)
                 {
                     int3 baseC = int3(floor((worldPos - _TSVGI_GridOriginSize.xyz) / voxelSize));
-                    static const int3 offsets[6] = {
-                        int3(0, -1, 0), int3(0, 1, 0),
+                    static const int3 offsets[7] = {
+                        int3(0, -1, 0), int3(0, -2, 0), int3(0, 1, 0),
                         int3(1, 0, 0), int3(-1, 0, 0),
                         int3(0, 0, 1), int3(0, 0, -1)
                     };
                     [unroll]
-                    for (int k = 0; k < 6; ++k)
+                    for (int k = 0; k < 7; ++k)
                     {
                         int3 nc = baseC + offsets[k];
                         if (IsCellInBounds(nc))
@@ -479,30 +683,119 @@ Shader "Hidden/TSVoxelGI/Pipeline"
                 if (!foundSolid)
                     return 0;
 
+                // Reject view-dependent smooth/metallic specular glints so camera angle never injects false white GI spikes
+                if (!emissiveNeighbor && gb1.a > 0.45)
+                {
+                    float specWeight = saturate((gb1.a - 0.45) * 2.5);
+                    float3 maxDiffuse = max(albedo, float3(0.04, 0.04, 0.04)) * 6.0;
+                    directRad = lerp(directRad, min(directRad, maxDiffuse), specWeight);
+                }
+
                 uint flat = VoxelFlatIndex(cell);
-
-                // Only overwrite voxel albedo when this pixel belongs directly to that solid surface
-                if (!emissiveNeighbor)
-                    _TSVGI_VoxelAlbedoUAV[flat] = PackAlbedoConfidence(albedo, 255u);
-
                 uint curTick = (uint)clamp(_TSVGI_FeedbackParams.z, 1.0, 255.0);
-                // Smoothly keep bright direct/emissive hotspots (like fireplace stones) while still updating across ticks
                 uint prevPacked = _TSVGI_VoxelDirectRadUAV[flat];
                 float3 prevRad;
                 uint prevStamp;
-                if (UnpackDirectRadiance(prevPacked, prevRad, prevStamp) && prevStamp == curTick)
+                bool hasPrev = UnpackDirectRadiance(prevPacked, prevRad, prevStamp);
+
+                // Smooth, race-resilient voxel albedo EMA:
+                // - max(albedo, gb1.rgb * 0.25) prevents metallic=1 iron bands/rivets (where diffuse gb0.rgb == 0)
+                //   from punching pitch-black holes into 0.50m wood/stone voxels.
+                // - Gentle EMA + dark-crack floor eliminates 4 Hz (0.25s) black/grey square pops.
+                if (!emissiveNeighbor)
                 {
-                    // Same tick: keep the brighter sample inside this 0.5m voxel (captures hearth glow & sunlit grass cleanly)
-                    directRad = max(prevRad, directRad);
+                    const float3 kAlbLuma = float3(0.2126, 0.7152, 0.0722);
+                    float3 surfAlb = max(albedo, gb1.rgb * 0.25);
+                    uint prevAlbPacked = _TSVGI_VoxelAlbedoUAV[flat];
+                    uint prevConf = prevAlbPacked >> 24;
+                    float3 prevAlb = UnpackAlbedo(prevAlbPacked);
+
+                    if (prevConf < 255u)
+                    {
+                        float3 nextAlb = (prevConf > 0u) ? lerp(prevAlb, surfAlb, 0.45) : surfAlb;
+                        _TSVGI_VoxelAlbedoUAV[flat] = PackAlbedoConfidence(nextAlb, 255u);
+                    }
+                    else
+                    {
+                        float prevLuma = dot(prevAlb, kAlbLuma);
+                        float surfLuma = dot(surfAlb, kAlbLuma);
+                        if (!hasPrev || prevStamp != curTick)
+                        {
+                            float3 guardedAlb = max(surfAlb, prevAlb * 0.80);
+                            float3 nextAlb = lerp(prevAlb, guardedAlb, 0.12);
+                            if (any(abs(nextAlb - prevAlb) > 0.008))
+                                _TSVGI_VoxelAlbedoUAV[flat] = PackAlbedoConfidence(nextAlb, 255u);
+                        }
+                        else if (surfLuma > prevLuma + 0.03)
+                        {
+                            float3 nextAlb = lerp(prevAlb, surfAlb, 0.15);
+                            if (any(abs(nextAlb - prevAlb) > 0.008))
+                                _TSVGI_VoxelAlbedoUAV[flat] = PackAlbedoConfidence(nextAlb, 255u);
+                        }
+                    }
                 }
-                else if (prevStamp != 0u)
+
+                if (hasPrev && prevStamp == curTick)
                 {
-                    // New tick: smooth temporal EMA across ticks so flickering flames & shadows don't pop
-                    directRad = lerp(prevRad, directRad, 0.35);
+                    // Same tick: smoothly converge upward toward brighter sub-pixels while skipping redundant darker UAV stores
+                    if (all(directRad <= prevRad + 0.015))
+                        return 0;
+                    directRad = lerp(prevRad, max(prevRad, directRad), 0.35);
+                }
+                else if (hasPrev)
+                {
+                    // New tick (4 Hz): cap worst-case dark-subpixel race dip to -12% (0.88x) instead of -35%..100% sawtooth
+                    directRad = max(prevRad * 0.88, lerp(prevRad, directRad, 0.25));
                 }
 
                 _TSVGI_VoxelDirectRadUAV[flat] = PackDirectRadiance(directRad, curTick);
                 return 0;
+            }
+            ENDCG
+        }
+
+        // =====================================================================
+        // Pass 5: Pre-Reflection Baked GBuffer0.a Capture (ColorMask A only!)
+        // Executed at CameraEvent.BeforeReflections right after Blit(CameraTarget, _gbufferAmbientRt)
+        // so _gbufferAmbientRt.rgb holds pure GBuffer3 diffuse ambient (zero specular reflections)
+        // and _gbufferAmbientRt.a holds pre-SSAO baked occlusion for AmbientOnly SSAO tracking.
+        // =====================================================================
+        Pass
+        {
+            Name "CAPTURE_PRE_AO"
+            Cull Off ZWrite Off ZTest Always Blend Off ColorMask A
+            CGPROGRAM
+            #pragma target 5.0
+            #pragma vertex PreAoVert
+            #pragma fragment PreAoFrag
+            #include "UnityCG.cginc"
+
+            sampler2D _CameraGBufferTexture0;
+
+            struct v2f
+            {
+                float4 pos : SV_POSITION;
+                float2 uv  : TEXCOORD0;
+            };
+
+            v2f PreAoVert(uint id : SV_VertexID)
+            {
+                const float2 corners[6] = {
+                    float2(0, 0), float2(0, 1), float2(1, 0),
+                    float2(1, 0), float2(0, 1), float2(1, 1)
+                };
+                float2 uv = corners[id];
+                float2 ndc = uv * 2.0 - 1.0;
+
+                v2f o;
+                o.pos = float4(ndc.x, ndc.y * _ProjectionParams.x, 0.0, 1.0);
+                o.uv = uv;
+                return o;
+            }
+
+            float4 PreAoFrag(v2f i) : SV_Target
+            {
+                return float4(0.0, 0.0, 0.0, tex2D(_CameraGBufferTexture0, i.uv).a);
             }
             ENDCG
         }

@@ -1,5 +1,77 @@
 # Changelog
 
+## v0.4.5
+
+### English
+- **Fixed Bright Patches & Black Speckles on Tiles, Boulders, and Walls**: Reworked surface bias clamping to early-out in open air and march strictly forward from the surface, eliminating bright glowing patches on hollow desert/terrace tiles and black voxel speckles on rocks and castle walls while keeping smooth ground-bounce undersides on pumpkins and rounded props.
+- **Snapped `GI Radius (m)` Slider & Much Taller Vertical Coverage**: Added a dynamic probe grid with a snapped `GI Radius` slider (`16`–`40 m`, default `32 m`, capped at `32 m` for `1.0 m` spacing) and expanded vertical coverage to `21`–`26 m` anchored upward from the play floor — tall castle walls, towers, and multi-story tavern roofs stay fully lit with zero extra steady-state GPU cost.
+
+### Русский
+- **Исправлены светлые пятна и чёрные точки на плитках, валунах и стенах**: Ограничение смещения выборки теперь мгновенно завершается в открытом воздухе и проверяет ячейки строго вперёд от поверхности — это полностью убрало светящиеся квадраты на полых плитках пустыни/террас и чёрные вкрапления на камнях и стенах замков, сохранив мягкий отскок снизу на тыквах и округлых пропсах.
+- **Ползунок `Радиус GI (м)` и увеличенная высота охвата**: Внедрена динамическая сетка проб с пошаговым ползунком `Радиус GI` (`16`–`40 м`, по умолчанию `32 м`, до `32 м` при шаге `1.0 м`), а вертикальный охват увеличен до `21`–`26 м` со смещением вверх от игрового этажа — высокие стены замков, башни и многоэтажные крыши таверн больше не обрезаются по высоте без дополнительной нагрузки на FPS.
+
+## v0.4.4
+
+### English
+- **Soft Contact Lighting on Rounded Props & Undersides**: Prevented probe sampling bias from pushing downward-facing prop surfaces (pumpkins, boulders, furniture undersides) into solid ground or wall voxels, replacing the harsh black underside band with smooth contact occlusion and natural ground bounce.
+- **Higher-Precision Sub-2m Probe Spacing (`1.0` / `1.5` / `2.0 m`)**: Replaced coarse `2.5` / `3.0 m` spacing options with finer `1.0 m` (ultra-crisp close-ups & Photo Mode), `1.5 m` (detailed interiors & villages), and `2.0 m` (new default, auto-migrated) presets, with improved probe escape relocation and Free-Fly centering at `1.0 m` spacing.
+
+### Русский
+- **Мягкое контактное освещение на округлых пропсах**: Предотвращено проталкивание точки выборки проб сквозь твёрдые воксели пола и стен на нижних гранях объектов (тыквы, валуны, мебель) — резкая чёрная полоса снизу заменена естественным мягким затенением и отскоком от земли.
+- **Более точные шаги сетки проб (`1.0` / `1.5` / `2.0 м`)**: Грубые режимы `2.5` и `3.0 м` заменены точными вариантами `1.0 м` (максимальная детализация вблизи и в Фоторежиме), `1.5 м` (детальные интерьеры и деревни) и `2.0 м` (новое значение по умолчанию с автомиграцией), а также улучшена релокация проб и центрирование в режиме свободной камеры при шаге `1.0 м`.
+
+## v0.4.3
+
+### English
+- **Preserved Natural Golden Candlelight & Sky Reflections**: Moved ambient capture ahead of deferred reflections so skybox specular sheen is never stripped from wood, food, or metal surfaces, and switched warm direct candle/torch lighting to hue-preserving ambient replacement — wooden tables, bars, and props stay warm golden-amber instead of turning crimson while cool unlit shadows keep full cyan ambient removal.
+- **Balanced Fiery-Orange Torch Bounce & Near-Field Candle Glow**: Applied gentle luminance-preserving spectral balancing to local-light and multi-bounce color so wall torches cast rich warm orange GI without red runaway on dark oak, and improved near-field lighting clearance so tabletop candles bounce natural warmth onto nearby chairs, mugs, and props.
+- **Flicker-Free Voxel Surface Cache**: Replaced per-tick surface overwrites with smooth temporal accumulation and metallic-surface protection, eliminating the periodic black/grey square flicker visible in the `Voxels` debug view.
+
+### Русский
+- **Сохранены естественный золотистый свет свечей и отражения неба**: Захват базового амбиента перенесён до прохода отражений, чтобы с дерева, пропсов и металла не срезались блики неба, а для тёплого прямого света свечей и факелов включено сохранение оттенка при замене амбиента — деревянные столы и барная стойка остаются тёплого золотистого оттенка вместо багрового, при этом в неосвещённых тенях по-прежнему полностью убирается сине-зелёный оттенок.
+- **Сбалансированный оранжевый отскок факелов и ближний свет свечей**: Добавлено мягкое энергосберегающее выравнивание спектра для локальных огней и мульти-отскока, чтобы настенные факелы давали живой тёплый оранжевый GI без ухода в багровый на тёмном дубе, а настольные свечи лучше освещали соседние стулья, посуду и пропсы.
+- **Устранено мерцание воксельного кэша**: Жёсткая перезапись цветов и света поверхности по тикам заменена плавным временным сглаживанием с защитой металлических поверхностей — в режиме отладки `Воксели` больше нет периодического мерцания чёрных и серых квадратов.
+
+## v0.4.2
+
+### English
+- **Exact Per-Pixel Vanilla Ambient Replacement (True Root Fix for Crimson Wood & Candle-Lit Surfaces)**: Captures TaleSpire's exact per-pixel deferred ambient before direct lighting instead of subtracting an analytical estimate. Eliminates green/blue channel clipping on dark wooden tables and floors under torches and candles while keeping self-emissive flames, crystals, and UI rings untouched.
+- **Restored True Warm Firelight Bounce**: Removed the interim color-compression workaround now that ambient subtraction is exact — torches, candles, and fireplaces cast rich natural warm orange bounce light while grass and snow retain crisp true-to-albedo bounce.
+
+### Русский
+- **Точная попиксельная замена базового амбиента (корневое исправление «багрового дерева»)**: Мод теперь захватывает точный попиксельный амбиент TaleSpire до прохода прямого освещения вместо приближённого вычитания. Это полностью устраняет обрезание зелёного и синего каналов на тёмных деревянных столах и полах под свечами и факелами, сохраняя самосвечение пламени, кристаллов и колец выделения.
+- **Возвращён естественный тёплый отскок огня**: Убрано временное смягчение цвета отскоков — теперь при точном вычитании амбиента факелы, свечи и камины дают насыщенный тёплый оранжевый свет, а трава и снег сохраняют чистый естественный цвет отскока.
+
+## v0.4.1
+
+### English
+- **True Golden-Amber Wall-Torch GI on Dark Wood**: Upgraded bounce color balancing to hue-symmetric energy-preserving spectral compression and added subtle indirect dielectric/metallic sheen in the final composite — wall torches and sconces now cast warm golden-amber bounce light on dark oak floors instead of crimson-red, while preserving vivid green grass, magical glow, and indirect metal reflections.
+- **Version Display in Settings Window**: Added the active mod version (`v0.4.1`) directly in the settings window title bar for easy verification in-game.
+
+### Русский
+- **Настоящий золотистый отскок настенных факелов на тёмном дереве**: Балансировка цвета отскоков переведена на симметричное энергосберегающее спектральное смягчение с добавлением мягкого непрямого диэлектрического/металлического блика в итоговом композитинге — настенные факелы и бра теперь дают тёплый золотисто-янтарный отскок на тёмных дубовых полах вместо багрово-красного, сохраняя сочную зелень травы, магическое свечение и отражения на металле.
+- **Отображение версии в окне настроек**: Текущая версия мода (`v0.4.1`) теперь отображается прямо в заголовке окна настроек для быстрой проверки в игре.
+
+## v0.4.0
+
+### English
+- **Eliminated Wall Light Leaks & Corridor Over-Brightening**: Fixed outdoor sunlight leaking through thin walls and restored proper interior shadowing in narrow corridors surrounded by solid rock.
+- **Natural Golden-Amber Torch Bounce on Wood**: Fixed overly crimson/red multi-bounce color saturation under torches and fireplaces on dark wooden floors, restoring warm golden-amber firelight while keeping green grass and colored magical glow vivid.
+- **Cardinal Sun & Voxel Raytracing Fixes**: Fixed sun-angle raymarching artifacts and coarse-grid stepping inaccuracies for cleaner bounce lighting and shadows at every sun orientation, plus smoother probe border filtering and linear-space firefly suppression.
+- **Instant Probe Relocation & Seamless Camera Scrolling**: Probes trapped inside geometry now relocate into open air before their first trace; surface colors and captured glow persist cleanly across camera movement while stale light stamps expire automatically and specular glints are rejected.
+- **Multiplayer `TSDynamicLights` & Live Board Sync**: Added client/player support for synced `TSDynamicLights` in multiplayer, matched spotlight cone falloff, prevented duplicate light counting, and automatically revoxelizes newly streamed board zones and live edits.
+- **Improved Coverage, Ground-Floor Priority & Tuned Defaults**: Switched boundary feathering to preserve a wider full-strength indoor/ground core, prioritized ground-floor and camera-focus probes on reset, and tuned default Stability (`0.97`), Normal Bias (`0.55`), and View Bias (`0.05`) (auto-migrated) to remove self-shadowing artifacts while keeping crisp shadows under roofs and canopies.
+- **Performance & UI Polish**: Faster GPU distance blending, cached command/shader bindings, zero-allocation light sorting and UI rendering, full Russian localization for status/toggle labels, improved chat input hotkey detection, and clean window/focus state handling.
+
+### Русский
+- **Устранены протечки света сквозь стены и засветка коридоров**: Исправлена протечка наружного света через тонкие стены и восстановлено корректное затенение интерьеров в узких коридорах среди сплошной породы.
+- **Естественный золотистый свет факелов на дереве**: Исправлено чрезмерное покраснение мульти-отскока от факелов и каминов на тёмных деревянных полах — возвращён тёплый золотисто-янтарный оттенок при сохранении сочного зелёного отскока травы и цветного магического свечения.
+- **Исправлена трассировка под прямыми углами солнца**: Устранены артефакты воксельного реймарчинга при кардинальных азимутах солнца и неточности шага по грубой сетке, улучшена фильтрация границ проб и подавление «светлячков» в линейном пространстве.
+- **Мгновенная релокация проб и сохранение кэша при скролле**: Пробы внутри твёрдых блоков смещаются в свободное пространство до первой трассировки; цвета поверхностей и захваченное свечение переносятся при движении камеры, устаревшие метки света очищаются автоматически, а зеркальные блики отфильтровываются.
+- **Мультиплеерный `TSDynamicLights` и авто-обновление доски**: Добавлена поддержка удалённых источников `TSDynamicLights` на клиентах игроков в мультиплеере, согласован профиль конуса прожекторов, убрано дублирование огней и добавлена автоматическая перевокселизация при подгрузке зон и редактировании карты.
+- **Улучшенная зона охвата, приоритет нижних этажей и новые значения по умолчанию**: Анизотропный фейд границ сохраняет более широкую зону полной силы GI в помещениях, при сбросе сначала просчитываются нижние этажи и область у камеры, а обновлённые значения Стабильности (`0.97`), Смещения по нормали (`0.55`) и Смещения к камере (`0.05`) (с автомиграцией) убирают самозатенение и сохраняют чёткие тени под крышами и кронами.
+- **Производительность и полировка интерфейса**: Ускорено смешивание дистанций на GPU, кэшированы привязки шейдеров и команд, убраны лишние аллокации при сортировке огней и отрисовке UI, переведены русские статусы и переключатели, улучшена проверка ввода текста для хоткея и сброс состояния при потере фокуса.
+
 ## v0.3.0
 
 ### English

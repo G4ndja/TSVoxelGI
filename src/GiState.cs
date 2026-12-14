@@ -1,3 +1,5 @@
+using UnityEngine;
+
 namespace TSVoxelGIprototipe
 {
     internal enum DebugViewMode
@@ -6,6 +8,17 @@ namespace TSVoxelGIprototipe
         GiOnly = 1,
         Voxels = 2,
         Before = 3
+    }
+
+    internal enum GiStatusKind : byte
+    {
+        Idle = 0,
+        ShaderInitFailed = 1,
+        Disabled = 2,
+        WaitingForBoard = 3,
+        RequiresDeferred = 4,
+        Voxelizing = 5,
+        Active = 6
     }
 
     internal sealed class GiState
@@ -20,10 +33,11 @@ namespace TSVoxelGIprototipe
         public float TorchBounce = 1.50f;
         public float MultiBounce = 0.72f;
 
-        public float Hysteresis = 0.94f;
-        public float NormalBias = 0.25f;
-        public float ViewBias = 0.12f;
-        public float ProbeSpacing = 2.5f;
+        public float Hysteresis = 0.97f;
+        public float NormalBias = 0.55f;
+        public float ViewBias = 0.05f;
+        public float ProbeSpacing = 2.0f;
+        public int GiRadius = 32;
         public int ProbesPerFrame = 384;
         public int RaysPerProbe = 48;
         public bool ProbeRelocation = true;
@@ -43,6 +57,7 @@ namespace TSVoxelGIprototipe
         public int VoxelizedInstanceCount;
         public bool VoxelizerReady;
         public bool DdgiReady;
+        public GiStatusKind StatusKind = GiStatusKind.Idle;
         public string StatusNote = "Idle";
 
         public void ResetDefaults()
@@ -53,15 +68,25 @@ namespace TSVoxelGIprototipe
             SunBounce = 1.25f;
             TorchBounce = 1.50f;
             MultiBounce = 0.72f;
-            Hysteresis = 0.94f;
-            NormalBias = 0.25f;
-            ViewBias = 0.12f;
-            ProbeSpacing = 2.5f;
+            Hysteresis = 0.97f;
+            NormalBias = 0.55f;
+            ViewBias = 0.05f;
+            ProbeSpacing = 2.0f;
+            GiRadius = 32;
             ProbesPerFrame = 384;
             RaysPerProbe = 48;
             ProbeRelocation = true;
             GBufferAlbedoFeedback = true;
             DebugView = DebugViewMode.Final;
+        }
+
+        public static int MaxRadiusForSpacing(float spacing) => spacing <= 1.25f ? 32 : 40;
+
+        public static int SnapRadius(int radius, float spacing = 2.0f)
+        {
+            int maxR = MaxRadiusForSpacing(spacing);
+            int snapped = ((radius + 2) / 4) * 4;
+            return Mathf.Clamp(snapped, 16, maxR);
         }
     }
 }

@@ -1,4 +1,5 @@
 #pragma kernel CSClearProbes
+#pragma kernel CSRelocateActiveProbes
 #pragma kernel CSRayTraceProbes
 #pragma kernel CSBlendIrradianceAndRelocate
 #pragma kernel CSBlendDistance
@@ -37,6 +38,9 @@ SamplerState sampler_TSVGI_IrradianceAtlasRO;
 float4 _TSVGI_GridOriginSize;     // xyz = voxel grid min, w = voxelSize
 float4 _TSVGI_ProbeOrigin;        // xyz = probe grid world origin, w = currentTick (1..255)
 float4 _TSVGI_ProbeSpacing;       // xyz = probe spacing, w = maxProbeDist (length(spacing) * 1.5)
+int4   _TSVGI_ProbeGridDim;       // xyz = (probeX, probeY, probeZ), w = probeCount
+int4   _TSVGI_AtlasLayout;        // x = probesPerRow, y = probeRows, zw = unused
+float4 _TSVGI_AtlasInvSize;       // xy = 1 / irrAtlasSize, zw = 1 / distAtlasSize
 int4   _TSVGI_ScrollOffset;       // xyz = integer toroidal scroll offset, w = unused
 int4   _TSVGI_ClearScrollMin;     // selective clear bounds (w < 0 = clear all)
 int4   _TSVGI_ClearScrollMax;
@@ -66,9 +70,9 @@ bool IsVoxelSolid(int3 cell)
 float3 SafeInv(float3 d)
 {
     return float3(
-        abs(d.x) > 1e-6 ? rcp(d.x) : 1e6,
-        abs(d.y) > 1e-6 ? rcp(d.y) : 1e6,
-        abs(d.z) > 1e-6 ? rcp(d.z) : 1e6);
+        abs(d.x) > 1e-6 ? rcp(d.x) : (d.x >= 0.0 ? 1e6 : -1e6),
+        abs(d.y) > 1e-6 ? rcp(d.y) : (d.y >= 0.0 ? 1e6 : -1e6),
+        abs(d.z) > 1e-6 ? rcp(d.z) : (d.z >= 0.0 ? 1e6 : -1e6));
 }
 
 bool TraceVoxelDDA(
@@ -143,33 +147,63 @@ bool TraceVoxelDDA(
         if (t > maxDistGrid || !IsCellInBounds(cell))
             return false;
 
-        int3 coarse = cell >> 2;
-        if (_TSVGI_CoarseGrid[CoarseFlatIndex(coarse)] == 0u)
+        [loop]
+        for (int cs = 0; cs < 4; ++cs)
         {
-            float3 coarseExit = float3((coarse + int3(stepDir.x > 0 ? 1 : 0, stepDir.y > 0 ? 1 : 0, stepDir.z > 0 ? 1 : 0)) * 4);
+            int3 coarse = cell >> 2;
+            if (_TSVGI_CoarseGrid[CoarseFlatIndex(coarse)] != 0u)
+                break;
+
+            int3 coarseMin = coarse * 4;
+            int3 coarseMax = coarseMin + 3;
+            float3 coarseExit = float3(
+                stepDir.x > 0 ? (coarseMin.x + 4) : coarseMin.x,
+                stepDir.y > 0 ? (coarseMin.y + 4) : coarseMin.y,
+                stepDir.z > 0 ? (coarseMin.z + 4) : coarseMin.z);
             float3 tExit = (coarseExit - gridOrigin) * invDir;
-            float tJump = min(tExit.x, min(tExit.y, tExit.z)) + 1e-4;
-            if (tJump > t)
+
+            if (tExit.x <= tExit.y && tExit.x <= tExit.z)
             {
-                t = tJump;
-                if (t > maxDistGrid)
-                    return false;
+                if (tExit.x <= t) break;
+                t = tExit.x;
+                if (t > maxDistGrid) return false;
                 float3 newPos = gridOrigin + rayDir * t;
-                cell = int3(floor(newPos));
-                if (!IsCellInBounds(cell))
-                    return false;
-                float3 nb = float3(cell) + float3(
-                    stepDir.x > 0 ? 1.0 : 0.0,
-                    stepDir.y > 0 ? 1.0 : 0.0,
-                    stepDir.z > 0 ? 1.0 : 0.0);
-                tMax = (nb - gridOrigin) * invDir;
-                if (tExit.x <= tExit.y && tExit.x <= tExit.z)
-                    lastNormal = float3(-stepDir.x, 0.0, 0.0);
-                else if (tExit.y <= tExit.z)
-                    lastNormal = float3(0.0, -stepDir.y, 0.0);
-                else
-                    lastNormal = float3(0.0, 0.0, -stepDir.z);
+                cell.x = stepDir.x > 0 ? (coarseMin.x + 4) : (coarseMin.x - 1);
+                cell.y = clamp((int)floor(newPos.y), coarseMin.y, coarseMax.y);
+                cell.z = clamp((int)floor(newPos.z), coarseMin.z, coarseMax.z);
+                lastNormal = float3(-stepDir.x, 0.0, 0.0);
             }
+            else if (tExit.y <= tExit.z)
+            {
+                if (tExit.y <= t) break;
+                t = tExit.y;
+                if (t > maxDistGrid) return false;
+                float3 newPos = gridOrigin + rayDir * t;
+                cell.x = clamp((int)floor(newPos.x), coarseMin.x, coarseMax.x);
+                cell.y = stepDir.y > 0 ? (coarseMin.y + 4) : (coarseMin.y - 1);
+                cell.z = clamp((int)floor(newPos.z), coarseMin.z, coarseMax.z);
+                lastNormal = float3(0.0, -stepDir.y, 0.0);
+            }
+            else
+            {
+                if (tExit.z <= t) break;
+                t = tExit.z;
+                if (t > maxDistGrid) return false;
+                float3 newPos = gridOrigin + rayDir * t;
+                cell.x = clamp((int)floor(newPos.x), coarseMin.x, coarseMax.x);
+                cell.y = clamp((int)floor(newPos.y), coarseMin.y, coarseMax.y);
+                cell.z = stepDir.z > 0 ? (coarseMin.z + 4) : (coarseMin.z - 1);
+                lastNormal = float3(0.0, 0.0, -stepDir.z);
+            }
+
+            if (!IsCellInBounds(cell))
+                return false;
+
+            float3 nb = float3(cell) + float3(
+                stepDir.x > 0 ? 1.0 : 0.0,
+                stepDir.y > 0 ? 1.0 : 0.0,
+                stepDir.z > 0 ? 1.0 : 0.0);
+            tMax = max((nb - gridOrigin) * invDir, t);
         }
 
         if (IsVoxelSolid(cell))
@@ -227,27 +261,60 @@ bool TraceVoxelShadow(float3 worldOrigin, float3 rayDir, float maxDistWorld)
         if (t >= maxDistGrid || !IsCellInBounds(cell))
             return false;
 
-        int3 coarse = cell >> 2;
-        if (_TSVGI_CoarseGrid[CoarseFlatIndex(coarse)] == 0u)
+        [loop]
+        for (int cs = 0; cs < 4; ++cs)
         {
-            float3 coarseExit = float3((coarse + int3(stepDir.x > 0 ? 1 : 0, stepDir.y > 0 ? 1 : 0, stepDir.z > 0 ? 1 : 0)) * 4);
+            int3 coarse = cell >> 2;
+            if (_TSVGI_CoarseGrid[CoarseFlatIndex(coarse)] != 0u)
+                break;
+
+            int3 coarseMin = coarse * 4;
+            int3 coarseMax = coarseMin + 3;
+            float3 coarseExit = float3(
+                stepDir.x > 0 ? (coarseMin.x + 4) : coarseMin.x,
+                stepDir.y > 0 ? (coarseMin.y + 4) : coarseMin.y,
+                stepDir.z > 0 ? (coarseMin.z + 4) : coarseMin.z);
             float3 tExit = (coarseExit - gridOrigin) * invDir;
-            float tJump = min(tExit.x, min(tExit.y, tExit.z)) + 1e-4;
-            if (tJump > t)
+
+            if (tExit.x <= tExit.y && tExit.x <= tExit.z)
             {
-                t = tJump;
-                if (t >= maxDistGrid)
-                    return false;
+                if (tExit.x <= t) break;
+                t = tExit.x;
+                if (t >= maxDistGrid) return false;
                 float3 newPos = gridOrigin + rayDir * t;
-                cell = int3(floor(newPos));
-                if (!IsCellInBounds(cell))
-                    return false;
-                float3 nb = float3(cell) + float3(
-                    stepDir.x > 0 ? 1.0 : 0.0,
-                    stepDir.y > 0 ? 1.0 : 0.0,
-                    stepDir.z > 0 ? 1.0 : 0.0);
-                tMax = (nb - gridOrigin) * invDir;
+                cell.x = stepDir.x > 0 ? (coarseMin.x + 4) : (coarseMin.x - 1);
+                cell.y = clamp((int)floor(newPos.y), coarseMin.y, coarseMax.y);
+                cell.z = clamp((int)floor(newPos.z), coarseMin.z, coarseMax.z);
             }
+            else if (tExit.y <= tExit.z)
+            {
+                if (tExit.y <= t) break;
+                t = tExit.y;
+                if (t >= maxDistGrid) return false;
+                float3 newPos = gridOrigin + rayDir * t;
+                cell.x = clamp((int)floor(newPos.x), coarseMin.x, coarseMax.x);
+                cell.y = stepDir.y > 0 ? (coarseMin.y + 4) : (coarseMin.y - 1);
+                cell.z = clamp((int)floor(newPos.z), coarseMin.z, coarseMax.z);
+            }
+            else
+            {
+                if (tExit.z <= t) break;
+                t = tExit.z;
+                if (t >= maxDistGrid) return false;
+                float3 newPos = gridOrigin + rayDir * t;
+                cell.x = clamp((int)floor(newPos.x), coarseMin.x, coarseMax.x);
+                cell.y = clamp((int)floor(newPos.y), coarseMin.y, coarseMax.y);
+                cell.z = stepDir.z > 0 ? (coarseMin.z + 4) : (coarseMin.z - 1);
+            }
+
+            if (!IsCellInBounds(cell))
+                return false;
+
+            float3 nb = float3(cell) + float3(
+                stepDir.x > 0 ? 1.0 : 0.0,
+                stepDir.y > 0 ? 1.0 : 0.0,
+                stepDir.z > 0 ? 1.0 : 0.0);
+            tMax = max((nb - gridOrigin) * invDir, t);
         }
 
         if (IsVoxelSolid(cell))
@@ -275,14 +342,14 @@ float3 GetRotatedRayDir(uint rayIdx, uint numRays)
 void CSClearProbes(uint3 id : SV_DispatchThreadID)
 {
     uint probeIdx = id.x;
-    if (probeIdx >= TSVGI_PROBE_COUNT)
+    if (probeIdx >= (uint)_TSVGI_ProbeGridDim.w)
         return;
 
     bool clearThis = (_TSVGI_ClearScrollMin.w < 0);
     if (!clearThis)
     {
-        int3 probeCounts = int3(TSVGI_PROBE_X, TSVGI_PROBE_Y, TSVGI_PROBE_Z);
-        int3 storageCoord = ProbeIndexToStorageCoord(probeIdx);
+        int3 probeCounts = _TSVGI_ProbeGridDim.xyz;
+        int3 storageCoord = ProbeIndexToStorageCoord(probeIdx, probeCounts);
         int3 gridCoord = ToroidalMod(storageCoord - _TSVGI_ScrollOffset.xyz, probeCounts);
         if (any(gridCoord < _TSVGI_ClearScrollMin.xyz) || any(gridCoord >= _TSVGI_ClearScrollMax.xyz))
             clearThis = true;
@@ -294,7 +361,7 @@ void CSClearProbes(uint3 id : SV_DispatchThreadID)
     // 0.25 = freshly cleared, awaiting first priority raytrace (hidden from shading until traced)
     _TSVGI_ProbeStatesRW[probeIdx] = float4(0.0, 0.0, 0.0, 0.25);
 
-    uint2 tile = ProbeIndexToAtlasTile(probeIdx);
+    uint2 tile = ProbeIndexToAtlasTile(probeIdx, (uint)_TSVGI_AtlasLayout.x);
     uint2 irrOrigin = tile * TSVGI_IRR_TILE;
     float3 initSky = pow(max(_TSVGI_EquatorColor.rgb * 0.35, 0.0), 1.0 / TSVGI_IRR_GAMMA);
 
@@ -310,8 +377,110 @@ void CSClearProbes(uint3 id : SV_DispatchThreadID)
 }
 
 // =============================================================================
-// 2. Ray Trace Active Batch (Priority Fresh Probes + Round-Robin)
+// 2. Pre-Trace Probe Relocation (Escapes Solid Voxels on Frame 0 Before Raytrace)
 // =============================================================================
+[numthreads(64, 1, 1)]
+void CSRelocateActiveProbes(uint3 id : SV_DispatchThreadID)
+{
+    uint batchIdx = id.x;
+    if (batchIdx >= _TSVGI_BatchParams.y)
+        return;
+
+    uint probeIdx = _TSVGI_ActiveProbeIndices[batchIdx];
+    float4 pState = _TSVGI_ProbeStatesRW[probeIdx];
+    float3 offset = pState.xyz;
+    float age = pState.w;
+
+    if (_TSVGI_BlendParams.w < 0.5)
+    {
+        if (any(abs(offset) > 1e-4))
+            _TSVGI_ProbeStatesRW[probeIdx] = float4(0.0, 0.0, 0.0, age < 0.0 ? 0.25 : age);
+        return;
+    }
+
+    float voxelSize = _TSVGI_GridOriginSize.w;
+    float invVoxelSize = rcp(voxelSize);
+    int3 probeCounts = _TSVGI_ProbeGridDim.xyz;
+    int3 sc = ProbeIndexToStorageCoord(probeIdx, probeCounts);
+    int3 gc = ToroidalMod(sc - _TSVGI_ScrollOffset.xyz, probeCounts);
+    float3 baseProbePos = _TSVGI_ProbeOrigin.xyz + float3(gc) * _TSVGI_ProbeSpacing.xyz;
+    float3 curProbePos = baseProbePos + offset;
+
+    int3 curCell = int3(floor((curProbePos - _TSVGI_GridOriginSize.xyz) * invVoxelSize));
+    if (!IsCellInBounds(curCell))
+        return;
+
+    // Already in an open voxel: preserve settle-lock (age >= 6) so probes never drift or shimmer
+    if (!IsVoxelSolid(curCell))
+        return;
+
+    float3 maxOff = _TSVGI_ProbeSpacing.xyz * 0.48;
+    int3 anchorCell = int3(floor((baseProbePos - _TSVGI_GridOriginSize.xyz) * invVoxelSize));
+    float3 bestOffset = offset;
+    float bestScore = 1e6;
+
+    [loop]
+    for (int dy = -2; dy <= 2; ++dy)
+    {
+        [loop]
+        for (int dz = -2; dz <= 2; ++dz)
+        {
+            [loop]
+            for (int dx = -2; dx <= 2; ++dx)
+            {
+                int3 c = anchorCell + int3(dx, dy, dz);
+                if (!IsCellInBounds(c) || IsVoxelSolid(c))
+                    continue;
+
+                // At sub-2.0m probe spacing (e.g. 1.0m -> maxOff = 0.48m), an adjacent open 0.50m voxel's center
+                // can be > 0.48m away while its safe interior (0.12..0.88) is easily reachable within maxOff!
+                float3 cellMin = _TSVGI_GridOriginSize.xyz + (float3(c) + 0.12) * voxelSize;
+                float3 cellMax = _TSVGI_GridOriginSize.xyz + (float3(c) + 0.88) * voxelSize;
+                float3 cellCenter = (cellMin + cellMax) * 0.5;
+                float3 targetPos = clamp(baseProbePos + clamp(cellCenter - baseProbePos, -maxOff, maxOff), cellMin, cellMax);
+                float3 candOffset = targetPos - baseProbePos;
+                if (any(abs(candOffset) > maxOff))
+                    continue;
+
+                int3 above = c + int3(0, 1, 0);
+                float openBonus = (IsCellInBounds(above) && !IsVoxelSolid(above)) ? 0.12 * voxelSize : 0.0;
+                float score = length(candOffset) - (dy >= 0 ? 0.08 * voxelSize : 0.0) - openBonus;
+                if (score < bestScore)
+                {
+                    bestScore = score;
+                    bestOffset = candOffset;
+                }
+            }
+        }
+    }
+
+    if (bestScore < 1e5)
+    {
+        float nextAge = (age < 0.8) ? 0.25 : min(age, 1.5);
+        _TSVGI_ProbeStatesRW[probeIdx] = float4(bestOffset, nextAge);
+    }
+}
+
+// =============================================================================
+// 3. Ray Trace Active Batch (Priority Fresh Probes + Round-Robin)
+// =============================================================================
+
+// Hue-symmetric, scale-invariant, 100% Rec.709 luminance-conserving power chroma compression.
+// Gently broadens local torch/emissive bounce so TaleSpire's pow(c*i, 2.2) orange-red torches keep
+// rich fiery orange in GI Only (~5:1 R:G) without collapsing into 55:1 crimson on dark oak wood.
+float3 SpectralSoften(float3 c, float exponent)
+{
+    const float3 kLuma = float3(0.2126, 0.7152, 0.0722);
+    float3 pos = max(c, 0.0);
+    float luma = dot(pos, kLuma);
+    if (luma <= 1e-6)
+        return pos;
+    float3 normC = pos * rcp(luma);
+    float3 soft = pow(max(normC, 1e-4), exponent);
+    float softLuma = dot(soft, kLuma);
+    return soft * (luma * rcp(max(softLuma, 1e-5)));
+}
+
 [numthreads(64, 1, 1)]
 void CSRayTraceProbes(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThreadID)
 {
@@ -322,8 +491,8 @@ void CSRayTraceProbes(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThread
         return;
 
     uint probeIdx = _TSVGI_ActiveProbeIndices[batchIdx];
-    int3 probeCounts = int3(TSVGI_PROBE_X, TSVGI_PROBE_Y, TSVGI_PROBE_Z);
-    int3 storageCoord = ProbeIndexToStorageCoord(probeIdx);
+    int3 probeCounts = _TSVGI_ProbeGridDim.xyz;
+    int3 storageCoord = ProbeIndexToStorageCoord(probeIdx, probeCounts);
     int3 gridCoord = ToroidalMod(storageCoord - _TSVGI_ScrollOffset.xyz, probeCounts);
 
     float4 pState = _TSVGI_ProbeStatesRO[probeIdx];
@@ -358,7 +527,7 @@ void CSRayTraceProbes(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThread
         outDist = hitDist;
         float voxelSize = _TSVGI_GridOriginSize.w;
         float3 hitPos = probePos + rayDir * hitDist;
-        float3 shadowOrigin = hitPos + hitNormal * (0.6 * voxelSize);
+        float3 shadowOrigin = hitPos + hitNormal * (0.15 * voxelSize);
         uint flatIdx = VoxelFlatIndex(hitCell);
         float3 albedo = min(UnpackAlbedo(_TSVGI_VoxelAlbedo[flatIdx]), 0.85);
 
@@ -373,22 +542,35 @@ void CSRayTraceProbes(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThread
             cacheWeight = 1.0 - smoothstep(18.0, 36.0, (float)age);
         }
 
-        // B. Analytical Direct Light (Sun + 8x2x8 Clustered Point/Spot Lights — supports 512 lights at 4x speed!)
-        float3 analyticalDirect = float3(0.0, 0.0, 0.0);
-
+        // B. Analytical Direct Light (Decoupled Sun + 8x2x8 Clustered Point/Spot Lights)
         float sunBounceScale = _TSVGI_SunDirIntensity.w;
-        if (sunBounceScale > 0.001)
+        bool sunActive = (_TSVGI_SunColor.w > 0.5);
+        float3 rawSun = float3(0.0, 0.0, 0.0);
+        bool sunUnoccluded = false;
+
+        if (sunActive && (sunBounceScale > 0.001 || cacheWeight > 0.001))
         {
             float3 sunDir = _TSVGI_SunDirIntensity.xyz;
             float ndl = dot(hitNormal, sunDir);
-            if (ndl > 0.0 && !TraceVoxelShadow(shadowOrigin, sunDir, 28.0))
+            if (ndl > 0.0)
             {
-                analyticalDirect += _TSVGI_SunColor.rgb * (ndl * sunBounceScale);
+                if (!TraceVoxelShadow(shadowOrigin, sunDir, 36.0))
+                {
+                    sunUnoccluded = true;
+                    rawSun = _TSVGI_SunColor.rgb * ndl;
+                }
+            }
+            else if (cacheWeight > 0.001)
+            {
+                // Stair-stepped terrain riser check so sunlit hills scale with SunBounce rather than TorchBounce
+                float3 skyCheckOrigin = hitPos + float3(0.0, 0.65 * voxelSize, 0.0);
+                sunUnoccluded = (sunDir.y > 0.02) && !TraceVoxelShadow(skyCheckOrigin, sunDir, 36.0);
             }
         }
 
         float torchScale = _TSVGI_EquatorColor.w;
-        if (_TSVGI_BatchParams.w > 0u && torchScale > 0.001)
+        float3 rawTorches = float3(0.0, 0.0, 0.0);
+        if (_TSVGI_BatchParams.w > 0u && (torchScale > 0.001 || cacheWeight > 0.001))
         {
             // Lookup 8x2x8 cluster cell containing hitPos
             float3 volSize = float3(TSVGI_VOXEL_X, TSVGI_VOXEL_Y, TSVGI_VOXEL_Z) * voxelSize;
@@ -412,7 +594,12 @@ void CSRayTraceProbes(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThread
 
                 float dist = sqrt(distSq);
                 float3 L = toLight * rcp(dist);
-                float ndl = dot(hitNormal, L);
+                float rawNdl = dot(hitNormal, L);
+                // Soft near-field wrap within 2.5 voxels (1.25m) so short-range table candles & sconces
+                // quantized inside 0.50m table/candelabra voxels bounce warm light onto nearby props/chairs
+                // without leaking through solid backfaces (rawNdl < -0.28 still culled).
+                float nearWrap = 1.0 - smoothstep(voxelSize * 1.0, voxelSize * 2.5, dist);
+                float ndl = saturate((rawNdl + 0.28 * nearWrap) * rcp(1.0 + 0.28 * nearWrap));
                 if (ndl <= 0.0)
                     continue;
 
@@ -420,45 +607,66 @@ void CSRayTraceProbes(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThread
                 if (lt.DirectionCone.w > -1.5)
                 {
                     float cosAng = dot(-L, lt.DirectionCone.xyz);
-                    if (cosAng < lt.DirectionCone.w)
+                    if (cosAng <= lt.DirectionCone.w)
                         continue;
-                    spotAtten = saturate((cosAng - lt.DirectionCone.w) * rcp(max(1.0 - lt.DirectionCone.w, 0.05)));
-                    spotAtten *= spotAtten;
+                    spotAtten = smoothstep(lt.DirectionCone.w, lerp(lt.DirectionCone.w, 1.0, 0.23), cosAng);
                 }
 
                 float ratio = dist / range;
                 float window = saturate(1.0 - ratio * ratio);
                 float atten = (window * window) / (1.0 + 0.30 * distSq);
 
-                if (dist > voxelSize * 1.65)
+                if (dist > voxelSize * 2.1)
                 {
-                    if (TraceVoxelShadow(shadowOrigin, L, dist - voxelSize * 1.35))
+                    if (TraceVoxelShadow(shadowOrigin, L, dist - voxelSize * 1.75))
                         continue;
                 }
 
-                analyticalDirect += lt.ColorIntensity.rgb * (lt.ColorIntensity.w * ndl * atten * spotAtten * torchScale);
+                rawTorches += lt.ColorIntensity.rgb * (lt.ColorIntensity.w * ndl * atten * spotAtten);
             }
         }
 
-        float bounceGain = max(sunBounceScale, torchScale * 0.85);
-        float3 analyticalSurfRad = albedo * analyticalDirect;
-        float3 directSurfRad = lerp(analyticalSurfRad, max(cachedDirectRad * clamp(bounceGain, 0.25, 2.5), analyticalSurfRad * 0.5), cacheWeight);
+        float3 torchBounceAlbedo = SpectralSoften(albedo, 0.72);
+        float3 multiAlbedo = SpectralSoften(albedo, 0.78);
+
+        float3 sunSurf = albedo * (rawSun * sunBounceScale);
+        float3 torchSurf = SpectralSoften(torchBounceAlbedo * (rawTorches * torchScale), 0.66);
+        float3 analyticalSurfRad = sunSurf + torchSurf;
+        float3 directSurfRad = analyticalSurfRad;
+
+        if (cacheWeight > 0.001)
+        {
+            float3 rawTorchSurf = albedo * rawTorches;
+            float3 softRawTorch = SpectralSoften(torchBounceAlbedo * rawTorches, 0.66);
+            float3 torchSub = max(rawTorchSurf, softRawTorch);
+            float3 cachedSunAndEmissive = max(0.0, cachedDirectRad - torchSub);
+            float3 maxSunCap = sunUnoccluded ? (albedo * _TSVGI_SunColor.rgb) : float3(0.0, 0.0, 0.0);
+            float3 cachedSun = min(cachedSunAndEmissive, maxSunCap);
+            float3 emissiveBounce = SpectralSoften(max(0.0, cachedSunAndEmissive - maxSunCap) * (torchScale * 0.85), 0.66);
+            float3 cachedSurfRad = torchSurf + cachedSun * sunBounceScale + emissiveBounce;
+            directSurfRad = lerp(analyticalSurfRad, cachedSurfRad, cacheWeight);
+        }
 
         // C. Infinite Multi-Bounce GI from Previous Frame's Probe Atlas
         float multiBounce = _TSVGI_GroundColor.w;
         float3 prevBounce = float3(0.0, 0.0, 0.0);
         if (multiBounce > 0.001)
         {
+            // hitPos already sits on the outer 0.50m voxel face, so cap secondary bounce bias
+            // to avoid over-shooting across narrow 2m corridors when screen NormalBias/ViewBias are high
+            float bounceNormalBias = min(_TSVGI_BlendParams.y, 0.35);
+            float bounceViewBias = min(_TSVGI_BlendParams.z, 0.20);
             float unusedConf;
             prevBounce = DDGISampleIrradiance(
                 hitPos, hitNormal, -rayDir,
                 _TSVGI_ProbeOrigin.xyz, _TSVGI_ProbeSpacing.xyz, _TSVGI_ScrollOffset.xyz,
-                _TSVGI_BlendParams.y, _TSVGI_BlendParams.z,
+                probeCounts, (uint)_TSVGI_AtlasLayout.x, _TSVGI_AtlasInvSize,
+                bounceNormalBias, bounceViewBias,
                 _TSVGI_IrradianceAtlasRO, _TSVGI_DistanceAtlasRO, sampler_TSVGI_IrradianceAtlasRO,
                 _TSVGI_ProbeStatesRO, unusedConf);
         }
 
-        radiance = directSurfRad + albedo * (prevBounce * multiBounce);
+        radiance = directSurfRad + multiAlbedo * (prevBounce * multiBounce);
         radiance = min(max(radiance, 0.0), 12.0);
     }
 
@@ -466,10 +674,11 @@ void CSRayTraceProbes(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThread
 }
 
 // =============================================================================
-// 3. Blend Irradiance (6x6 + 1px Border) & Damped Probe Relocation
+// 4. Blend Irradiance (6x6 + 1px Border) & Sub-Voxel Settle Clearance
 // =============================================================================
 groupshared float4 gs_RayData[64];
 groupshared float3 gs_RayDir[64];
+groupshared float3 gs_IrrTile[TSVGI_IRR_TILE][TSVGI_IRR_TILE];
 groupshared float  gs_ProbeHysteresis;
 groupshared uint   gs_SkipIrradiance;
 
@@ -516,68 +725,40 @@ void CSBlendIrradianceAndRelocate(uint3 groupId : SV_GroupID, uint3 localId : SV
         float backfaceRatio = (float)backfaceCount / max((float)numRays, 1.0);
         float3 offset = pState.xyz;
         float age = pState.w; // <0 = trapped, 0.25 = freshly cleared, >=1.0 = valid
+        bool active = (backfaceRatio <= 0.25);
 
-        if (_TSVGI_BlendParams.w > 0.5)
+        if (active && _TSVGI_BlendParams.w > 0.5 && age < 6.5)
         {
-            float3 maxOff = _TSVGI_ProbeSpacing.xyz * 0.44;
+            float3 maxOff = _TSVGI_ProbeSpacing.xyz * 0.48;
             float voxelSize = _TSVGI_GridOriginSize.w;
+            float invVoxelSize = rcp(voxelSize);
+            int3 probeCounts = _TSVGI_ProbeGridDim.xyz;
+            int3 sc = ProbeIndexToStorageCoord(probeIdx, probeCounts);
+            int3 gc = ToroidalMod(sc - _TSVGI_ScrollOffset.xyz, probeCounts);
+            float3 baseProbePos = _TSVGI_ProbeOrigin.xyz + float3(gc) * _TSVGI_ProbeSpacing.xyz;
 
-            if (backfaceRatio > 0.25)
+            float3 candOffset = offset;
+            bool tryMove = false;
+            if (closestFront < 0.20 * voxelSize && farthestFront > voxelSize)
             {
-                int3 probeCounts = int3(TSVGI_PROBE_X, TSVGI_PROBE_Y, TSVGI_PROBE_Z);
-                int3 sc = ProbeIndexToStorageCoord(probeIdx);
-                int3 gc = ToroidalMod(sc - _TSVGI_ScrollOffset.xyz, probeCounts);
-                float3 probePos = _TSVGI_ProbeOrigin.xyz + float3(gc) * _TSVGI_ProbeSpacing.xyz + offset;
-                int3 baseCell = int3(floor((probePos - _TSVGI_GridOriginSize.xyz) / voxelSize));
-
-                float3 escape = float3(0.0, 0.0, 0.0);
-                float bestDist = 1e6;
-                [unroll]
-                for (int dy = -1; dy <= 2; ++dy)
-                {
-                    [unroll]
-                    for (int dz = -1; dz <= 1; ++dz)
-                    {
-                        [unroll]
-                        for (int dx = -1; dx <= 1; ++dx)
-                        {
-                            if (dx == 0 && dy == 0 && dz == 0) continue;
-                            int3 c = baseCell + int3(dx, dy, dz);
-                            if (IsCellInBounds(c) && !IsVoxelSolid(c))
-                            {
-                                float3 delta = float3(dx, dy, dz) * voxelSize;
-                                float score = length(delta) - (dy > 0 ? 0.15 : 0.0);
-                                if (score < bestDist)
-                                {
-                                    bestDist = score;
-                                    escape = delta;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if (bestDist < 1e5)
-                {
-                    offset = clamp(offset + escape * 0.65, -maxOff, maxOff);
-                    age = 0.25; // Re-initialize cleanly at escaped position
-                }
+                float3 push = -closestFrontDir * (0.22 * voxelSize - closestFront);
+                candOffset = clamp(offset + push * 0.45, -maxOff, maxOff);
+                tryMove = true;
             }
-            else if (age < 6.5)
+            else if (closestFront > voxelSize * 1.8 && length(offset) > 0.02)
             {
-                if (closestFront < 0.20 * voxelSize && farthestFront > voxelSize)
-                {
-                    float3 push = -closestFrontDir * (0.22 * voxelSize - closestFront);
-                    offset = clamp(offset + push * 0.45, -maxOff, maxOff);
-                }
-                else if (closestFront > voxelSize * 1.8 && length(offset) > 0.02)
-                {
-                    offset *= 0.94;
-                }
+                candOffset = offset * 0.94;
+                tryMove = true;
+            }
+
+            if (tryMove)
+            {
+                int3 candCell = int3(floor((baseProbePos + candOffset - _TSVGI_GridOriginSize.xyz) * invVoxelSize));
+                if (IsCellInBounds(candCell) && !IsVoxelSolid(candCell))
+                    offset = candOffset;
             }
         }
 
-        bool active = (backfaceRatio <= 0.30);
         gs_SkipIrradiance = active ? 0u : 1u;
 
         float baseHyst = _TSVGI_BlendParams.x;
@@ -591,7 +772,7 @@ void CSBlendIrradianceAndRelocate(uint3 groupId : SV_GroupID, uint3 localId : SV
     }
     GroupMemoryBarrierWithGroupSync();
 
-    uint2 tileOrigin = ProbeIndexToAtlasTile(probeIdx) * TSVGI_IRR_TILE;
+    uint2 tileOrigin = ProbeIndexToAtlasTile(probeIdx, (uint)_TSVGI_AtlasLayout.x) * TSVGI_IRR_TILE;
     bool isInterior = (localId.x >= 1u && localId.x <= TSVGI_IRR_INNER &&
                        localId.y >= 1u && localId.y <= TSVGI_IRR_INNER);
 
@@ -613,42 +794,65 @@ void CSBlendIrradianceAndRelocate(uint3 groupId : SV_GroupID, uint3 localId : SV
             }
         }
 
+        uint2 dst = tileOrigin + localId.xy;
+        float3 outEnc;
         if (weightSum > 1e-5)
         {
-            float3 newIrr = result * rcp(weightSum);
-            float3 encoded = pow(max(newIrr, 0.0), 1.0 / TSVGI_IRR_GAMMA);
-
-            uint2 dst = tileOrigin + localId.xy;
-            float3 prev = _TSVGI_IrradianceAtlasRW[dst].rgb;
+            float3 newIrr = max(result * rcp(weightSum), 0.0);
+            float3 prevEnc = max(_TSVGI_IrradianceAtlasRW[dst].rgb, 0.0);
             float h = gs_ProbeHysteresis;
 
-            float3 diff = encoded - prev;
-            float maxDiff = max(abs(diff.r), max(abs(diff.g), abs(diff.b)));
-            if (h > 0.7 && maxDiff > 0.12 && maxDiff < 0.55)
-                encoded = prev + diff * 0.55;
-            else if (maxDiff >= 0.55)
-                h = min(h, 0.85);
+            if (h <= 1e-4)
+            {
+                outEnc = pow(max(newIrr, 0.0), 1.0 / TSVGI_IRR_GAMMA);
+            }
+            else
+            {
+                float3 newEnc = pow(max(newIrr, 0.0), 1.0 / TSVGI_IRR_GAMMA);
+                float3 encDiff = newEnc - prevEnc;
+                float maxDiff = max(abs(encDiff.r), max(abs(encDiff.g), abs(encDiff.b)));
 
-            float3 blended = lerp(encoded, prev, h);
-            _TSVGI_IrradianceAtlasRW[dst] = float4(blended, 1.0);
+                // RTXGI perceptual firefly damping before unbiased linear-space EMA
+                if (h > 0.7 && maxDiff > 0.12 && maxDiff < 0.55)
+                {
+                    float3 dampedEnc = max(prevEnc + encDiff * 0.55, 0.0);
+                    newIrr = pow(max(dampedEnc, 0.0), TSVGI_IRR_GAMMA);
+                }
+                else if (maxDiff >= 0.55)
+                {
+                    h = min(h, 0.82);
+                }
+
+                float3 prevLin = pow(max(prevEnc, 0.0), TSVGI_IRR_GAMMA);
+                float3 blendedLin = lerp(newIrr, prevLin, h);
+                outEnc = pow(max(blendedLin, 0.0), 1.0 / TSVGI_IRR_GAMMA);
+            }
+            _TSVGI_IrradianceAtlasRW[dst] = float4(outEnc, 1.0);
         }
+        else
+        {
+            outEnc = _TSVGI_IrradianceAtlasRW[dst].rgb;
+        }
+        gs_IrrTile[localId.y][localId.x] = outEnc;
     }
 
     GroupMemoryBarrierWithGroupSync();
 
-    if (!isInterior)
+    if (!isInterior && gs_SkipIrradiance == 0u)
     {
         uint2 srcLocal = OctBorderSource(localId.xy, TSVGI_IRR_INNER);
-        _TSVGI_IrradianceAtlasRW[tileOrigin + localId.xy] = _TSVGI_IrradianceAtlasRW[tileOrigin + srcLocal];
+        _TSVGI_IrradianceAtlasRW[tileOrigin + localId.xy] = float4(gs_IrrTile[srcLocal.y][srcLocal.x], 1.0);
     }
 }
 
 // =============================================================================
-// 4. Blend Chebyshev Distance Moments (14x14 + 1px Border)
+// 5. Blend Chebyshev Distance Moments (14x14 + 1px Border)
 // =============================================================================
 groupshared float  gs_DistRay[64];
 groupshared float3 gs_DistDir[64];
+groupshared float2 gs_DistTile[TSVGI_DIST_TILE][TSVGI_DIST_TILE];
 groupshared float  gs_DistHysteresis;
+groupshared uint   gs_SkipDist;
 
 [numthreads(16, 16, 1)]
 void CSBlendDistance(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThreadID)
@@ -670,8 +874,9 @@ void CSBlendDistance(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThreadI
     }
     if (flatLocal == 0u)
     {
-        // Note: CSBlendIrradianceAndRelocate just bumped first-trace probes from 0.25 -> 1.5
+        // Note: CSBlendIrradianceAndRelocate just bumped first-trace probes from 0.25 -> 1.5 (or trapped -> -1.0)
         float age = _TSVGI_ProbeStatesRO[probeIdx].w;
+        gs_SkipDist = (age < 0.8) ? 1u : 0u;
         float baseHyst = _TSVGI_BlendParams.x;
         if (age <= 2.0) gs_DistHysteresis = 0.0;
         else if (age <= 4.5) gs_DistHysteresis = min(baseHyst, 0.75);
@@ -679,11 +884,11 @@ void CSBlendDistance(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThreadI
     }
     GroupMemoryBarrierWithGroupSync();
 
-    uint2 tileOrigin = ProbeIndexToAtlasTile(probeIdx) * TSVGI_DIST_TILE;
+    uint2 tileOrigin = ProbeIndexToAtlasTile(probeIdx, (uint)_TSVGI_AtlasLayout.x) * TSVGI_DIST_TILE;
     bool isInterior = (localId.x >= 1u && localId.x <= TSVGI_DIST_INNER &&
                        localId.y >= 1u && localId.y <= TSVGI_DIST_INNER);
 
-    if (isInterior)
+    if (isInterior && gs_SkipDist == 0u)
     {
         float3 texelDir = OctDecode(InteriorTexelToOct(localId.xy, TSVGI_DIST_INNER));
         float sumD = 0.0;
@@ -692,31 +897,44 @@ void CSBlendDistance(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThreadI
 
         for (uint r = 0u; r < numRays; ++r)
         {
-            float cosAng = max(0.0, dot(texelDir, gs_DistDir[r]));
-            float w = pow(cosAng, 50.0);
-            if (w > 1e-6)
-            {
-                float d = gs_DistRay[r];
-                sumD += d * w;
-                sumD2 += (d * d) * w;
-                weightSum += w;
-            }
+            float cosAng = dot(texelDir, gs_DistDir[r]);
+            if (cosAng <= 0.758)
+                continue;
+
+            float c2 = cosAng * cosAng;
+            float c4 = c2 * c2;
+            float c8 = c4 * c4;
+            float c16 = c8 * c8;
+            float c32 = c16 * c16;
+            float w = c32 * c16 * c2; // exact cosAng^50 without SFU log2/exp2
+
+            float d = gs_DistRay[r];
+            sumD += d * w;
+            sumD2 += (d * d) * w;
+            weightSum += w;
         }
 
+        uint2 dst = tileOrigin + localId.xy;
+        float2 outMoments;
         if (weightSum > 1e-6)
         {
             float2 moments = float2(sumD, sumD2) * rcp(weightSum);
-            uint2 dst = tileOrigin + localId.xy;
             float2 prev = _TSVGI_DistanceAtlasRW[dst];
-            _TSVGI_DistanceAtlasRW[dst] = lerp(moments, prev, gs_DistHysteresis);
+            outMoments = lerp(moments, prev, gs_DistHysteresis);
+            _TSVGI_DistanceAtlasRW[dst] = outMoments;
         }
+        else
+        {
+            outMoments = _TSVGI_DistanceAtlasRW[dst];
+        }
+        gs_DistTile[localId.y][localId.x] = outMoments;
     }
 
     GroupMemoryBarrierWithGroupSync();
 
-    if (!isInterior)
+    if (!isInterior && gs_SkipDist == 0u)
     {
         uint2 srcLocal = OctBorderSource(localId.xy, TSVGI_DIST_INNER);
-        _TSVGI_DistanceAtlasRW[tileOrigin + localId.xy] = _TSVGI_DistanceAtlasRW[tileOrigin + srcLocal];
+        _TSVGI_DistanceAtlasRW[tileOrigin + localId.xy] = gs_DistTile[srcLocal.y][srcLocal.x];
     }
 }

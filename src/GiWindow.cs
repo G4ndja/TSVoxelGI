@@ -13,12 +13,28 @@ namespace TSVoxelGIprototipe
         private const int WindowId = 849216;
         private const float WinWidth = 328f;
         private const float DefaultHeight = 520f;
+        private const int SliderSlotCount = 9;
+        private const string WindowTitle = "TSVoxelGI Prototype v" + GiPlugin.PluginVersion;
+        private static readonly string[] RadiusStepLabels = { "16m", "20m", "24m", "28m", "32m", "36m", "40m" };
 
         private readonly GiState _state;
         private readonly Action _onChanged;
         private readonly Action _onForceRebuild;
         private readonly WindowInputBlocker _inputBlocker = new WindowInputBlocker();
         private readonly GUIContent _sliderMeasure = new GUIContent(string.Empty);
+        private readonly float[] _sliderCachedVals = new float[SliderSlotCount];
+        private readonly string[] _sliderCachedLabels = new string[SliderSlotCount];
+
+        // Cached telemetry footer state (zero per-frame OnGUI string allocations)
+        private string _cachedStats = string.Empty;
+        private bool _statsInit;
+        private bool _lastStatsRu;
+        private GiStatusKind _lastStatsKind;
+        private int _lastStatsZones;
+        private int _lastStatsTotalLights;
+        private int _lastStatsNatLights;
+        private int _lastStatsScnLights;
+        private int _lastStatsDlLights;
 
         private Rect _rect = new Rect(24f, 180f, WinWidth, DefaultHeight);
         private bool _rectInitialized;
@@ -71,6 +87,11 @@ namespace TSVoxelGIprototipe
             _state = state;
             _onChanged = onChanged;
             _onForceRebuild = onForceRebuild;
+            for (int i = 0; i < SliderSlotCount; ++i)
+            {
+                _sliderCachedVals[i] = float.NaN;
+                _sliderCachedLabels[i] = string.Empty;
+            }
         }
 
         public void SyncWindowPosFromState()
@@ -137,7 +158,7 @@ namespace TSVoxelGIprototipe
             // Header bar (draggable) — always balance BeginHorizontal/EndHorizontal before returning!
             bool closeClicked = false;
             GUILayout.BeginHorizontal();
-            GUILayout.Label("TSVoxelGI Prototype", _titleStyle, GUILayout.Height(22f));
+            GUILayout.Label(WindowTitle, _titleStyle, GUILayout.Height(22f));
             GUILayout.FlexibleSpace();
             if (GUILayout.Button(ru ? "RU" : "EN", _btnStyle, GUILayout.Width(34f), GUILayout.Height(22f)))
             {
@@ -183,12 +204,12 @@ namespace TSVoxelGIprototipe
             // Section 1: Lighting Balance
             GUILayout.BeginVertical(_sectionStyle);
             GUILayout.Label(ru ? "Баланс GI" : "GI Lighting", _headerStyle);
-            changed |= DrawSlider(ru ? "Сила GI" : "GI Intensity", ref _state.GiIntensity, 0f, 2.5f, 1.0f, "F2");
-            changed |= DrawSlider(ru ? "Замена Ambient" : "Ambient Replace", ref _state.AmbientReplace, 0f, 1.0f, 0.85f, "P0");
-            changed |= DrawSlider(ru ? "Свет неба" : "Sky GI Weight", ref _state.SkyWeight, 0f, 2.0f, 1.0f, "F2");
-            changed |= DrawSlider(ru ? "Отскок солнца" : "Sun Bounce", ref _state.SunBounce, 0f, 3.0f, 1.25f, "F2");
-            changed |= DrawSlider(ru ? "Отскок факелов" : "Torch Bounce", ref _state.TorchBounce, 0f, 3.0f, 1.50f, "F2");
-            changed |= DrawSlider(ru ? "Мульти-отскок" : "Multi-Bounce", ref _state.MultiBounce, 0f, 0.90f, 0.72f, "P0");
+            changed |= DrawSlider(0, ru ? "Сила GI" : "GI Intensity", ref _state.GiIntensity, 0f, 2.5f, 1.0f, "F2");
+            changed |= DrawSlider(1, ru ? "Замена Ambient" : "Ambient Replace", ref _state.AmbientReplace, 0f, 1.0f, 0.85f, "P0");
+            changed |= DrawSlider(2, ru ? "Свет неба" : "Sky GI Weight", ref _state.SkyWeight, 0f, 2.0f, 1.0f, "F2");
+            changed |= DrawSlider(3, ru ? "Отскок солнца" : "Sun Bounce", ref _state.SunBounce, 0f, 3.0f, 1.25f, "F2");
+            changed |= DrawSlider(4, ru ? "Отскок факелов" : "Torch Bounce", ref _state.TorchBounce, 0f, 3.0f, 1.50f, "F2");
+            changed |= DrawSlider(5, ru ? "Мульти-отскок" : "Multi-Bounce", ref _state.MultiBounce, 0f, 0.90f, 0.72f, "P0");
             GUILayout.EndVertical();
 
             GUILayout.Space(6f);
@@ -234,42 +255,54 @@ namespace TSVoxelGIprototipe
                 // Probes/frame budget selector
                 GUILayout.BeginHorizontal();
                 GUILayout.Label(ru ? "Проб/кадр" : "Probes/Frame", _labelStyle, GUILayout.Width(104f));
-                changed |= DrawIntChip(192, ref _state.ProbesPerFrame);
-                changed |= DrawIntChip(384, ref _state.ProbesPerFrame);
-                changed |= DrawIntChip(768, ref _state.ProbesPerFrame);
+                changed |= DrawIntChip("192", 192, ref _state.ProbesPerFrame);
+                changed |= DrawIntChip("384", 384, ref _state.ProbesPerFrame);
+                changed |= DrawIntChip("768", 768, ref _state.ProbesPerFrame);
                 GUILayout.EndHorizontal();
 
                 // Rays/probe selector
                 GUILayout.BeginHorizontal();
                 GUILayout.Label(ru ? "Лучей/проба" : "Rays/Probe", _labelStyle, GUILayout.Width(104f));
-                changed |= DrawIntChip(32, ref _state.RaysPerProbe);
-                changed |= DrawIntChip(48, ref _state.RaysPerProbe);
-                changed |= DrawIntChip(64, ref _state.RaysPerProbe);
+                changed |= DrawIntChip("32", 32, ref _state.RaysPerProbe);
+                changed |= DrawIntChip("48", 48, ref _state.RaysPerProbe);
+                changed |= DrawIntChip("64", 64, ref _state.RaysPerProbe);
                 GUILayout.EndHorizontal();
 
                 // Probe spacing selector
                 GUILayout.BeginHorizontal();
                 GUILayout.Label(ru ? "Шаг проб (м)" : "Spacing (m)", _labelStyle, GUILayout.Width(104f));
+                changed |= DrawFloatChip("1.0", 1.0f, ref _state.ProbeSpacing);
+                changed |= DrawFloatChip("1.5", 1.5f, ref _state.ProbeSpacing);
                 changed |= DrawFloatChip("2.0", 2.0f, ref _state.ProbeSpacing);
-                changed |= DrawFloatChip("2.5", 2.5f, ref _state.ProbeSpacing);
-                changed |= DrawFloatChip("3.0", 3.0f, ref _state.ProbeSpacing);
                 GUILayout.EndHorizontal();
 
-                changed |= DrawSlider(ru ? "Стабильность" : "Stability", ref _state.Hysteresis, 0.60f, 0.97f, 0.94f, "F2");
-                changed |= DrawSlider(ru ? "Normal Bias" : "Normal Bias", ref _state.NormalBias, 0.05f, 0.60f, 0.25f, "F2");
-                changed |= DrawSlider(ru ? "View Bias" : "View Bias", ref _state.ViewBias, 0.0f, 0.40f, 0.12f, "F2");
+                int maxRad = GiState.MaxRadiusForSpacing(_state.ProbeSpacing);
+                if (_state.GiRadius > maxRad)
+                {
+                    _state.GiRadius = maxRad;
+                    changed = true;
+                }
+                changed |= DrawRadiusSlider(ru ? "Радиус GI (м)" : "GI Radius (m)", ref _state.GiRadius, maxRad);
+
+                changed |= DrawSlider(6, ru ? "Стабильность" : "Stability", ref _state.Hysteresis, 0.60f, 0.97f, 0.97f, "F2");
+                changed |= DrawSlider(7, ru ? "Normal Bias" : "Normal Bias", ref _state.NormalBias, 0.05f, 1.00f, 0.55f, "F2");
+                changed |= DrawSlider(8, ru ? "View Bias" : "View Bias", ref _state.ViewBias, 0.0f, 0.80f, 0.05f, "F2");
 
                 GUILayout.Space(2f);
                 GUILayout.BeginHorizontal();
-                if (GUILayout.Button((ru ? "Релокация: " : "Relocation: ") + (_state.ProbeRelocation ? "ON" : "OFF"),
-                    _state.ProbeRelocation ? _btnAccentStyle : _btnStyle, GUILayout.Height(22f)))
+                string relocLabel = ru
+                    ? (_state.ProbeRelocation ? "Релокация: ВКЛ" : "Релокация: ВЫКЛ")
+                    : (_state.ProbeRelocation ? "Relocation: ON" : "Relocation: OFF");
+                if (GUILayout.Button(relocLabel, _state.ProbeRelocation ? _btnAccentStyle : _btnStyle, GUILayout.Height(22f)))
                 {
                     _state.ProbeRelocation = !_state.ProbeRelocation;
                     changed = true;
                 }
                 GUILayout.Space(4f);
-                if (GUILayout.Button((ru ? "Кэш экрана: " : "Screen Cache: ") + (_state.GBufferAlbedoFeedback ? "ON" : "OFF"),
-                    _state.GBufferAlbedoFeedback ? _btnAccentStyle : _btnStyle, GUILayout.Height(22f)))
+                string cacheLabel = ru
+                    ? (_state.GBufferAlbedoFeedback ? "Кэш экрана: ВКЛ" : "Кэш экрана: ВЫКЛ")
+                    : (_state.GBufferAlbedoFeedback ? "Screen Cache: ON" : "Screen Cache: OFF");
+                if (GUILayout.Button(cacheLabel, _state.GBufferAlbedoFeedback ? _btnAccentStyle : _btnStyle, GUILayout.Height(22f)))
                 {
                     _state.GBufferAlbedoFeedback = !_state.GBufferAlbedoFeedback;
                     changed = true;
@@ -280,12 +313,9 @@ namespace TSVoxelGIprototipe
 
             GUILayout.EndScrollView();
 
-            // Telemetry footer
+            // Telemetry footer (cached, zero steady-state GC allocations)
             GUILayout.Space(5f);
-            string stats = ru
-                ? $"Статус: {_state.StatusNote} | Зон: {_state.VoxelizedZoneCount} | Свет: {_state.TotalActiveLights} (Нат:{_state.NativeLightCount} Сц:{_state.SceneLightCount} DL:{_state.DynamicLightCount})"
-                : $"Status: {_state.StatusNote} | Zones: {_state.VoxelizedZoneCount} | Lights: {_state.TotalActiveLights} (Nat:{_state.NativeLightCount} Scn:{_state.SceneLightCount} DL:{_state.DynamicLightCount})";
-            GUILayout.Label(stats, _mutedStyle);
+            GUILayout.Label(GetFormattedStats(ru), _mutedStyle);
             GUILayout.Label(ru ? "ПКМ по ползунку — сброс | Esc — закрыть" : "RMB on slider = reset | Esc = close", _mutedStyle);
 
             if (changed)
@@ -301,10 +331,54 @@ namespace TSVoxelGIprototipe
                 _state.DebugView = mode;
         }
 
-        private bool DrawIntChip(int val, ref int target)
+        private string GetFormattedStats(bool ru)
+        {
+            if (_statsInit &&
+                _lastStatsRu == ru &&
+                _lastStatsKind == _state.StatusKind &&
+                _lastStatsZones == _state.VoxelizedZoneCount &&
+                _lastStatsTotalLights == _state.TotalActiveLights &&
+                _lastStatsNatLights == _state.NativeLightCount &&
+                _lastStatsScnLights == _state.SceneLightCount &&
+                _lastStatsDlLights == _state.DynamicLightCount)
+            {
+                return _cachedStats;
+            }
+
+            _statsInit = true;
+            _lastStatsRu = ru;
+            _lastStatsKind = _state.StatusKind;
+            _lastStatsZones = _state.VoxelizedZoneCount;
+            _lastStatsTotalLights = _state.TotalActiveLights;
+            _lastStatsNatLights = _state.NativeLightCount;
+            _lastStatsScnLights = _state.SceneLightCount;
+            _lastStatsDlLights = _state.DynamicLightCount;
+
+            string statusText = GetLocalizedStatus(_state.StatusKind, ru);
+            _cachedStats = ru
+                ? $"Статус: {statusText} | Зон: {_lastStatsZones} | Свет: {_lastStatsTotalLights} (Нат:{_lastStatsNatLights} Сц:{_lastStatsScnLights} DL:{_lastStatsDlLights})"
+                : $"Status: {statusText} | Zones: {_lastStatsZones} | Lights: {_lastStatsTotalLights} (Nat:{_lastStatsNatLights} Scn:{_lastStatsScnLights} DL:{_lastStatsDlLights})";
+            return _cachedStats;
+        }
+
+        private static string GetLocalizedStatus(GiStatusKind kind, bool ru)
+        {
+            switch (kind)
+            {
+                case GiStatusKind.ShaderInitFailed: return ru ? "Ошибка шейдера" : "Shader Init Failed";
+                case GiStatusKind.Disabled: return ru ? "Выключен" : "Disabled";
+                case GiStatusKind.WaitingForBoard: return ru ? "Ожидание доски" : "Waiting for board";
+                case GiStatusKind.RequiresDeferred: return ru ? "Нужен Deferred" : "Requires Deferred";
+                case GiStatusKind.Voxelizing: return ru ? "Вокселизация..." : "Voxelizing...";
+                case GiStatusKind.Active: return ru ? "Активен" : "Active";
+                default: return ru ? "Ожидание" : "Idle";
+            }
+        }
+
+        private bool DrawIntChip(string label, int val, ref int target)
         {
             bool active = target == val;
-            if (GUILayout.Button(val.ToString(), active ? _btnAccentStyle : _btnStyle, GUILayout.Height(20f)))
+            if (GUILayout.Button(label, active ? _btnAccentStyle : _btnStyle, GUILayout.Height(20f)))
             {
                 if (!active) { target = val; return true; }
             }
@@ -321,7 +395,7 @@ namespace TSVoxelGIprototipe
             return false;
         }
 
-        private bool DrawSlider(string label, ref float value, float min, float max, float defaultVal, string fmt)
+        private bool DrawSlider(int slot, string label, ref float value, float min, float max, float defaultVal, string fmt)
         {
             GUILayout.BeginHorizontal();
             GUILayout.Label(label, _labelStyle, GUILayout.Width(104f));
@@ -347,7 +421,53 @@ namespace TSVoxelGIprototipe
                 modified = true;
             }
 
-            GUILayout.Label(value.ToString(fmt), _valueStyle, GUILayout.Width(44f));
+            if (float.IsNaN(_sliderCachedVals[slot]) || Mathf.Abs(value - _sliderCachedVals[slot]) > 0.0005f)
+            {
+                _sliderCachedVals[slot] = value;
+                _sliderCachedLabels[slot] = value.ToString(fmt);
+            }
+
+            GUILayout.Label(_sliderCachedLabels[slot], _valueStyle, GUILayout.Width(44f));
+            GUILayout.EndHorizontal();
+            return modified;
+        }
+
+        private bool DrawRadiusSlider(string label, ref int radius, int maxRad)
+        {
+            const int defaultRad = 32;
+            radius = Mathf.Clamp(((radius + 2) / 4) * 4, 16, maxRad);
+
+            GUILayout.BeginHorizontal();
+            GUILayout.Label(label, _labelStyle, GUILayout.Width(104f));
+
+            Rect sliderRect = GUILayoutUtility.GetRect(_sliderMeasure, _sliderStyle, GUILayout.ExpandWidth(true), GUILayout.Height(18f));
+            Event ev = Event.current;
+            bool reset = false;
+            if (ev.type == EventType.MouseDown && ev.button == 1 && sliderRect.Contains(ev.mousePosition))
+            {
+                ev.Use();
+                int targetDefault = Mathf.Min(defaultRad, maxRad);
+                if (radius != targetDefault)
+                {
+                    radius = targetDefault;
+                    reset = true;
+                }
+            }
+
+            float raw = GUI.HorizontalSlider(sliderRect, radius, 16f, maxRad, _sliderStyle, _thumbStyle);
+            bool modified = reset;
+            if (!reset)
+            {
+                int snapped = Mathf.Clamp(((Mathf.RoundToInt(raw) + 2) / 4) * 4, 16, maxRad);
+                if (snapped != radius)
+                {
+                    radius = snapped;
+                    modified = true;
+                }
+            }
+
+            int labelIdx = Mathf.Clamp((radius - 16) / 4, 0, RadiusStepLabels.Length - 1);
+            GUILayout.Label(RadiusStepLabels[labelIdx], _valueStyle, GUILayout.Width(44f));
             GUILayout.EndHorizontal();
             return modified;
         }

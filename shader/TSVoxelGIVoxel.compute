@@ -1,16 +1,27 @@
 #pragma kernel CSClearVoxels
+#pragma kernel CSCopySurface
+#pragma kernel CSReprojectSurface
+#pragma kernel CSExpireDirectRad
 #pragma kernel CSCullToVoxelVolume
 #pragma kernel CSBuildCoarseGrid
 
 #include "TSVoxelGICommon.hlsl"
 
 // =============================================================================
-// 1. Clear Voxel Buffers
+// 1. Clear Voxel Buffers & Reproject / Expire Surface Cache
 // =============================================================================
 RWStructuredBuffer<uint> _TSVGI_VoxelBitsRW;
 RWStructuredBuffer<uint> _TSVGI_CoarseGridRW;
 RWStructuredBuffer<uint> _TSVGI_VoxelAlbedoRW;
 RWStructuredBuffer<uint> _TSVGI_VoxelDirectRadRW;
+
+StructuredBuffer<uint> _TSVGI_ReprojectSrc;
+RWStructuredBuffer<uint> _TSVGI_ReprojectDst;
+
+int _TSVGI_ClearSurfaceCache;
+int _TSVGI_PruneEmptyCache;
+int4 _TSVGI_ReprojectShift; // xyz = integer voxel delta (newGridOrigin - oldGridOrigin) / voxelSize
+uint4 _TSVGI_ExpireParams;  // x = startIndex, y = count, z = currentTick (1..255), w = maxAgeTicks
 
 [numthreads(256, 1, 1)]
 void CSClearVoxels(uint3 id : SV_DispatchThreadID)
@@ -20,11 +31,57 @@ void CSClearVoxels(uint3 id : SV_DispatchThreadID)
         _TSVGI_VoxelBitsRW[idx] = 0u;
     if (idx < (TSVGI_COARSE_X * TSVGI_COARSE_Y * TSVGI_COARSE_Z))
         _TSVGI_CoarseGridRW[idx] = 0u;
-    if (idx < TSVGI_VOXEL_COUNT)
+    if (_TSVGI_ClearSurfaceCache != 0 && idx < TSVGI_VOXEL_COUNT)
     {
         _TSVGI_VoxelAlbedoRW[idx] = 0u;
         _TSVGI_VoxelDirectRadRW[idx] = 0u;
     }
+}
+
+[numthreads(256, 1, 1)]
+void CSCopySurface(uint3 id : SV_DispatchThreadID)
+{
+    uint idx = id.x;
+    if (idx < TSVGI_VOXEL_COUNT)
+        _TSVGI_ReprojectDst[idx] = _TSVGI_ReprojectSrc[idx];
+}
+
+[numthreads(8, 4, 8)]
+void CSReprojectSurface(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= TSVGI_VOXEL_X || id.y >= TSVGI_VOXEL_Y || id.z >= TSVGI_VOXEL_Z)
+        return;
+
+    int3 dstCell = int3(id);
+    int3 srcCell = dstCell + _TSVGI_ReprojectShift.xyz;
+    uint dstFlat = VoxelFlatIndex(dstCell);
+    uint val = 0u;
+    if (IsCellInBounds(srcCell))
+        val = _TSVGI_ReprojectSrc[VoxelFlatIndex(srcCell)];
+
+    _TSVGI_ReprojectDst[dstFlat] = val;
+}
+
+[numthreads(256, 1, 1)]
+void CSExpireDirectRad(uint3 id : SV_DispatchThreadID)
+{
+    uint localIdx = id.x;
+    if (localIdx >= _TSVGI_ExpireParams.y)
+        return;
+
+    uint idx = _TSVGI_ExpireParams.x + localIdx;
+    if (idx >= TSVGI_VOXEL_COUNT)
+        return;
+
+    uint packed = _TSVGI_VoxelDirectRadRW[idx];
+    uint stamp = (packed >> 24) & 255u;
+    if (stamp == 0u)
+        return;
+
+    uint curTick = clamp(_TSVGI_ExpireParams.z, 1u, 255u);
+    uint age = (curTick >= stamp) ? (curTick - stamp) : (255u - stamp + curTick);
+    if (age > _TSVGI_ExpireParams.w)
+        _TSVGI_VoxelDirectRadRW[idx] = 0u;
 }
 
 // =============================================================================
@@ -79,6 +136,7 @@ StructuredBuffer<ShaderState> TS_Zone_ShaderStateBuffer;
 RWStructuredBuffer<InstanceMatrix> TS_Zone_MasterTransformBuffer;
 RWBuffer<int> TS_Zone_Draw_IndirectArgsBuffer;
 
+uint _TSVGI_MaxMeshCount;
 float4 _TSVGI_CullMin; // xyz = voxel grid world min
 float4 _TSVGI_CullMax; // xyz = voxel grid world max
 
@@ -91,6 +149,15 @@ void CSCullToVoxelVolume(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_Gr
 
     // Skip non-shadow-casting subassets (decals, tiny foliage, transparent props)
     if ((wg.OptionsMask & 1u) == 0u)
+        return;
+
+    uint meshIdx = wg.MeshRendererIndex;
+    if (meshIdx >= _TSVGI_MaxMeshCount)
+        return;
+
+    uint baseOffset = TS_Zone_AssetMeshRendererOffsetBuffer[meshIdx];
+    uint maxSlots = TS_Zone_AssetMeshRendererOffsetBuffer[meshIdx + 1u] - baseOffset;
+    if (maxSlots == 0u)
         return;
 
     uint idx = dispatchThreadId.x - wg.IdOffset;
@@ -113,17 +180,21 @@ void CSCullToVoxelVolume(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_Gr
     if (any(bMax < _TSVGI_CullMin.xyz) || any(bMin > _TSVGI_CullMax.xyz))
         return;
 
-    uint meshIdx = wg.MeshRendererIndex;
-    uint baseOffset = TS_Zone_AssetMeshRendererOffsetBuffer[meshIdx];
     uint argIndex = meshIdx * 5u + 1u;
-
     int slot;
     InterlockedAdd(TS_Zone_Draw_IndirectArgsBuffer[argIndex], 1, slot);
-    TS_Zone_MasterTransformBuffer[baseOffset + (uint)slot] = m;
+    if ((uint)slot < maxSlots)
+    {
+        TS_Zone_MasterTransformBuffer[baseOffset + (uint)slot] = m;
+    }
+    else
+    {
+        InterlockedMin(TS_Zone_Draw_IndirectArgsBuffer[argIndex], (int)maxSlots);
+    }
 }
 
 // =============================================================================
-// 3. Build 4x4x4 Coarse Occupancy Grid (32x16x32) for Fast DDA Empty-Space Skip
+// 3. Build 4x4x4 Coarse Occupancy Grid (48x16x48) & Prune Shifted Empty Air
 // =============================================================================
 StructuredBuffer<uint> _TSVGI_VoxelBitsRO;
 
@@ -135,12 +206,13 @@ void CSBuildCoarseGrid(uint3 coarseId : SV_DispatchThreadID)
 
     int3 baseCell = int3(coarseId) * 4;
     uint anyOccupied = 0u;
+    bool pruneEmpty = (_TSVGI_PruneEmptyCache != 0);
 
     [loop]
-    for (int dy = 0; dy < 4 && anyOccupied == 0u; ++dy)
+    for (int dy = 0; dy < 4 && (pruneEmpty || anyOccupied == 0u); ++dy)
     {
         [loop]
-        for (int dz = 0; dz < 4 && anyOccupied == 0u; ++dz)
+        for (int dz = 0; dz < 4 && (pruneEmpty || anyOccupied == 0u); ++dz)
         {
             // 4 contiguous X voxels live inside a single 32-bit word (since baseCell.x is multiple of 4)
             uint flat0 = VoxelFlatIndex(int3(baseCell.x, baseCell.y + dy, baseCell.z + dz));
@@ -148,6 +220,19 @@ void CSBuildCoarseGrid(uint3 coarseId : SV_DispatchThreadID)
             uint nibble = (word >> (flat0 & 31u)) & 15u;
             if (nibble != 0u)
                 anyOccupied = 1u;
+
+            if (pruneEmpty && nibble != 15u)
+            {
+                [unroll]
+                for (uint dx = 0u; dx < 4u; ++dx)
+                {
+                    if ((nibble & (1u << dx)) == 0u)
+                    {
+                        _TSVGI_VoxelAlbedoRW[flat0 + dx] = 0u;
+                        _TSVGI_VoxelDirectRadRW[flat0 + dx] = 0u;
+                    }
+                }
+            }
         }
     }
 
