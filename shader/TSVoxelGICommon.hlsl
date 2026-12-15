@@ -70,8 +70,8 @@ uint PackAlbedoConfidence(float3 linearColor, uint confidence)
     return (a << 24) | (b << 16) | (g << 8) | r;
 }
 
-// One 32-bit entry per voxel. New samples compete by distance to the
-// cell centre. During resolve the priority byte becomes a countdown.
+// One 32-bit entry per voxel. Same-frame samples compete by perceptual luminance
+// (7-bit rank in bits 24..30). During resolve the priority byte becomes a countdown.
 // The low 24 bits always describe the same face and linear HDR value.
 uint SurfaceFace(float3 n)
 {
@@ -84,7 +84,7 @@ uint SurfaceFace(float3 n)
 uint PackSurfaceLight(float3 radiance, float3 normal, uint rank)
 {
     uint3 rgb = (uint3)round(sqrt(saturate(radiance * 0.125)) * 127.0);
-    return 0x80000000u | ((rank >> 1u) << 24u) | (SurfaceFace(normal) << 21u)
+    return 0x80000000u | (min(rank, 127u) << 24u) | (SurfaceFace(normal) << 21u)
         | (rgb.b << 14u) | (rgb.g << 7u) | rgb.r;
 }
 
@@ -129,67 +129,6 @@ float3 OctDecode(float2 p)
     if (v.z < 0.0)
         v.xy = (1.0 - abs(v.yx)) * SignNotZero(v.xy);
     return normalize(v);
-}
-
-// Each cell retains one representative geometric plane from rasterization.
-// 2x10 octahedral normal bits, 11 distance bits and a validity bit. The
-// normal points away from the cell centre. InterlockedMax chooses the
-// closest plane consistently, even when the three projections overlap.
-uint PackSurfacePlane(float3 posInCell, float3 geometricNormal)
-{
-    float len2 = dot(geometricNormal, geometricNormal);
-    if (len2 <= 1e-14) return 0;
-    float3 n = geometricNormal * rsqrt(len2);
-    float d = dot(posInCell - 0.5, n);
-    if (d < 0) n = -n;
-    uint2 oct = (uint2)round(saturate(OctEncode(n) * 0.5 + 0.5) * 1023.0);
-    uint rank = (uint)round((1.0 - saturate(abs(d))) * 2047.0);
-    return 0x80000000u | (rank << 20) | (oct.y << 10) | oct.x;
-}
-
-bool SameSurface(uint packed, float3 posInCell, float3 normal)
-{
-    if (packed == 0) return false;
-    float2 oct = float2(packed & 1023u, (packed >> 10) & 1023u);
-    float3 planeN = OctDecode(oct * (2.0 / 1023.0) - 1.0);
-    float d = 1.0 - float((packed >> 20) & 2047u) / 2047.0;
-    // Only tolerate the quantization error of the stored plane. Do not
-    // infer ownership from the distance to the next cell boundary.
-    return abs(dot(planeN, normal)) > 0.65 &&
-        abs(dot(posInCell - 0.5, planeN) - d) < 0.003;
-}
-
-// Walk every crossed face in ray order. Clamp on the original segment so
-// even grazing hits cannot push a shading point behind its own surface.
-float3 ClipProbeBias(float3 pos, float3 bias, float3 N, float4 grid,
-    StructuredBuffer<uint> occupancy, StructuredBuffer<uint> planes, bool checkOwner)
-{
-    float len = length(bias);
-    if (len < 1e-6) return pos;
-    float3 p = (pos - grid.xyz) / grid.w;
-    float3 v = bias / grid.w;
-    int3 cell = int3(floor(p));
-    if (all(cell == int3(floor(p + v)))) return pos + bias;
-    int3 dir = int3(sign(v));
-    float3 dt = rcp(max(abs(v), 1e-9));
-    float3 tMax = lerp(frac(p), 1.0 - frac(p), step(0.0, v)) * dt;
-    // At most ceil(sqrt(3) * 1.7 / 0.5) + 3 faces with the UI limits.
-    [loop]
-    for (int i = 0; i < 10; ++i)
-    {
-        float t = min(tMax.x, min(tMax.y, tMax.z));
-        if (t > 1.0) break;
-        int3 crossed = int3(step(tMax, t.xxx + 1e-6));
-        cell += dir * crossed;
-        tMax += dt * float3(crossed);
-        if (!IsCellInBounds(cell)) break;
-        uint f = VoxelFlatIndex(cell);
-        if ((occupancy[f >> 5] & (1u << (f & 31u))) == 0u) continue;
-        if (checkOwner && dot(N, bias) > 0.0 && SameSurface(planes[f], p - float3(cell), N))
-            continue;
-        return pos + bias * saturate(t - 0.001 / len);
-    }
-    return pos + bias;
 }
 
 float2 InteriorTexelToOct(uint2 localCoord, uint innerSize)
@@ -280,23 +219,17 @@ float3 EvalAnalyticalAmbient(float3 N, float3 skyCol, float3 eqCol, float3 gndCo
 }
 
 // -----------------------------------------------------------------------------
-// DDGI Volume Sampling (Majercik et al. 2019/2021 + Chebyshev Visibility)
+// DDGI Volume Sampling (Majercik et al. 2019/2021 + NVIDIA RTXGI Chebyshev)
 // state.w conventions:
-//   < 0.0  : trapped/inactive inside solid wall (skipped)
-//   0.25   : freshly scrolled, waiting for first trace (skipped -> zero pop-in!)
-//   >= 1.0 : traced valid probe (smoothly fades weight in on first trace, full at >= 1.5)
+//   < 0.0  : confirmed trapped/inactive inside solid wall or hollow cavity (resolved, skipped)
+//   0.25   : freshly scrolled, waiting for first trace (untraced, skipped -> zero pop-in!)
+//   >= 1.0 : traced valid probe
 // -----------------------------------------------------------------------------
-float BiasClearance(float3 pos, float3 safePos, float3 desired)
-{
-    float3 moved = safePos - pos;
-    float fraction = (dot(moved, moved) + 1e-8) / (dot(desired, desired) + 1e-8);
-    return smoothstep(0.18, 0.86, fraction);
-}
-
-float3 DDGISampleIrradianceBiased(
+float3 DDGISampleIrradiance(
     float3 worldPos,
     float3 biasedPos,
-    float3 N,
+    float3 N_geo,
+    float3 N_shading,
     float3 probeOrigin,
     float3 probeSpacing,
     int3 scrollOffset,
@@ -307,8 +240,6 @@ float3 DDGISampleIrradianceBiased(
     Texture2D<float2> distAtlas,
     SamplerState linearClamp,
     StructuredBuffer<float4> probeStates,
-    float receiverDepth,
-    float freePath,
     out float validConfidence)
 {
     float3 relPos = (biasedPos - probeOrigin) / probeSpacing;
@@ -318,9 +249,6 @@ float3 DDGISampleIrradianceBiased(
     float3 sumIrr = float3(0.0, 0.0, 0.0);
     float sumWeight = 0.0;
     float readySum = 0.0;
-    float4 front = 0;
-    float3 sumRadiance = 0;
-    float sumLinearWeight = 0;
 
     [unroll]
     for (int i = 0; i < 8; ++i)
@@ -335,6 +263,12 @@ float3 DDGISampleIrradianceBiased(
         float trilinearWeight = max(0.001, tri.x * tri.y * tri.z);
 
         float4 pState = probeStates[probeIdx];
+        if (pState.w < 0.0)
+        {
+            // Confirmed inactive wall/cavity probes are resolved: preserve readySum in corners
+            readySum += trilinearWeight;
+            continue;
+        }
         if (pState.w < 0.8) continue;
         readySum += trilinearWeight;
 
@@ -343,7 +277,7 @@ float3 DDGISampleIrradianceBiased(
         float3 toProbeUnbiased = probePos - worldPos;
         float unbiasedDist = length(toProbeUnbiased);
         float3 dirToProbeUnbiased = toProbeUnbiased * rcp(max(unbiasedDist, 1e-5));
-        float facing = dot(dirToProbeUnbiased, N);
+        float facing = dot(dirToProbeUnbiased, N_geo);
         float wrap = (facing + 1.0) * 0.5;
         float weight = (wrap * wrap) + 0.2;
 
@@ -355,13 +289,12 @@ float3 DDGISampleIrradianceBiased(
         float chebyshev = 1.0;
         if (distToProbe > distMoments.x)
         {
-            float variance = abs(distMoments.x * distMoments.x - distMoments.y);
-            variance = max(variance, 1e-4);
+            float variance = max(abs(distMoments.x * distMoments.x - distMoments.y), 0.0025);
             float diff = distToProbe - distMoments.x;
             chebyshev = variance / (variance + diff * diff);
             chebyshev = max(chebyshev * chebyshev * chebyshev, 0.0);
         }
-        weight *= max(0.0, chebyshev);
+        weight *= max(0.05, chebyshev);
 
         weight = max(1e-6, weight);
         const float crushThreshold = 0.2;
@@ -370,46 +303,21 @@ float3 DDGISampleIrradianceBiased(
 
         weight *= trilinearWeight;
 
-        float3 irr = irrAtlas.SampleLevel(linearClamp, ProbeIrradianceUV(probeIdx, N, probesPerRow, atlasInvSize.xy), 0).rgb;
-        // Keep the perceptual estimate for contacts. In open space use
-        // linear irradiance, rejecting back-side samples relative to the
-        // biased receiver instead of suppressing all high-contrast lights.
+        float3 irr = irrAtlas.SampleLevel(linearClamp, ProbeIrradianceUV(probeIdx, N_shading, probesPerRow, atlasInvSize.xy), 0).rgb;
         irr = pow(max(irr, 0.0), TSVGI_IRR_GAMMA * 0.5);
-        float frontWeight = weight * lerp(0.15, 1.0, smoothstep(-0.8, 0.0, -dot(dirFromProbe, N)));
-        sumRadiance += irr * irr * frontWeight;
-        sumLinearWeight += frontWeight;
+
         sumIrr += irr * weight;
         sumWeight += weight;
-
-        // A thin prop can fill an entire receiver voxel. In this case the
-        // probe sees the near face of that voxel, up to one cell in front
-        // of the mesh. Keep a separate estimate on the outward hemisphere.
-        // Only allow this estimate close to the visible surface.
-        if (receiverDepth > 0.0)
-        {
-            float gap = (distToProbe - distMoments.x) * saturate(facing);
-            float support = smoothstep(0.25, 0.75, facing) *
-                (1.0 - smoothstep(receiverDepth * 0.92, receiverDepth * 1.20, gap));
-            float3 axis = max(tri, 0.065);
-            front += float4(irr, 1.0) * (support * axis.x * axis.y * axis.z);
-        }
     }
 
-    // Only replace ambient when a real, visible probe contributed. A
-    // measured zero radiance remains black; missing data keeps vanilla.
-    validConfidence = saturate(readySum * 2.0) * smoothstep(1e-6, 0.0035, sumWeight);
+    // If all 8 surrounding probes are inactive (sumWeight == 0), fall back cleanly to vanilla ambient.
+    validConfidence = saturate(readySum * 2.0) * step(1e-6, sumWeight);
     float3 result = sumIrr * rcp(max(sumWeight, 1e-6));
-    if (receiverDepth > 0.0)
-    {
-        float rescue = (1.0 - validConfidence) * smoothstep(0.0003, 0.018, front.w);
-        float confidence = validConfidence + rescue;
-        result = (result * validConfidence + front.rgb * (rescue / max(front.w, 1e-6)))
-            / max(confidence, 1e-6);
-        validConfidence = confidence;
-    }
     result *= result;
-    float3 linearIrr = sumRadiance * rcp(max(sumLinearWeight, 1e-6));
-    return lerp(result, linearIrr, freePath * smoothstep(1e-5, 0.0035, sumLinearWeight));
+    // Wall-leak guard alongside RTXGI 0.05 Chebyshev floor: open surfaces have sumWeight >> 0.002,
+    // while dark rooms with inactive indoor probes will not normalize an occluded ~2.5e-5 outdoor probe.
+    result *= smoothstep(0.0, 0.002, sumWeight);
+    return result;
 }
 
 #endif

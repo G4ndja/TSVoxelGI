@@ -31,9 +31,11 @@ namespace TSVoxelGIprototipe
         private static readonly int IdPreDirectSource = Shader.PropertyToID("_TSVGI_PreDirectSource");
         private readonly CommandBuffer _beforeLighting = new CommandBuffer { name = "TSVoxelGI Reflections Baseline" };
 
-        // Constant 3.7mm offset keeps axis-aligned TaleSpire tile planes off integer floor() voxel seams
-        // while keeping all scroll deltas exact multiples of 4 voxels (2.0m).
-        private const float VoxelGridSeamBias = 0.0037f;
+        // Constant horizontal 3.7mm offset keeps axis-aligned walls off integer floor() voxel seams,
+        // while +8cm vertical bias keeps Y=0.0, 0.5, 1.0 floors & sculpted cobblestones cleanly inside
+        // a single floor voxel layer ([-0.42, +0.08]) while scroll deltas remain exact 2.0m (4-voxel) steps.
+        private const float VoxelGridSeamBiasXZ = 0.0037f;
+        private const float VoxelGridSeamBiasY = 0.08f;
 
         // R3 plastic-constant low-discrepancy sequence for jitter-free SO(3) ray rotations
         private const double R3_A1 = 0.8191725133961644;
@@ -43,7 +45,6 @@ namespace TSVoxelGIprototipe
         private static readonly int IdVoxelBits = Shader.PropertyToID("_TSVGI_VoxelBits");
         private static readonly int IdCoarseGrid = Shader.PropertyToID("_TSVGI_CoarseGrid");
         private static readonly int IdVoxelAlbedo = Shader.PropertyToID("_TSVGI_VoxelAlbedo");
-        private static readonly int IdSurfacePlanes = Shader.PropertyToID("_TSVGI_SurfacePlanes");
         private static readonly int IdLights = Shader.PropertyToID("_TSVGI_Lights");
         private static readonly int IdLightClusterCounts = Shader.PropertyToID("_TSVGI_LightClusterCounts");
         private static readonly int IdLightClusterIndices = Shader.PropertyToID("_TSVGI_LightClusterIndices");
@@ -119,6 +120,9 @@ namespace TSVoxelGIprototipe
         }
         private readonly ActiveProbe[] _activeProbeBatch = new ActiveProbe[MaxBatchProbes];
         private readonly double[] _lastTraceTime = new double[MaxProbeCount];
+        private readonly uint[] _batchStamp = new uint[MaxProbeCount];
+        private uint _stampEpoch;
+        private int _coreCursor;
         private int _warmupRemaining;
         private readonly int[] _priorityYOrder = new int[MaxProbeY];
         private int _pqHead;
@@ -385,6 +389,7 @@ namespace TSVoxelGIprototipe
             BuildPriorityYOrder(_probeY);
 
             _batchCursor = 0;
+            _coreCursor = 0;
             ClearPriorityQueue();
 
             _gridInitialized = false;
@@ -415,7 +420,6 @@ namespace TSVoxelGIprototipe
             _ddgiCs.SetBuffer(_kRayTrace, IdVoxelBits, _voxelizer.VoxelBits);
             _ddgiCs.SetBuffer(_kRayTrace, IdCoarseGrid, _voxelizer.CoarseGrid);
             _ddgiCs.SetBuffer(_kRayTrace, IdVoxelAlbedo, _voxelizer.VoxelAlbedo);
-            _ddgiCs.SetBuffer(_kRayTrace, IdSurfacePlanes, _voxelizer.SurfacePlanes);
             _ddgiCs.SetBuffer(_kRayTrace, IdSurfaceLight, _voxelizer.SurfaceLight);
             _ddgiCs.SetBuffer(_kRayTrace, IdLights, _lights.LightBuffer);
             _ddgiCs.SetBuffer(_kRayTrace, IdLightClusterCounts, _lights.ClusterCountsBuffer);
@@ -444,7 +448,6 @@ namespace TSVoxelGIprototipe
             _material.SetBuffer(IdProbeStates, _probeStates);
             _material.SetBuffer(IdVoxelBits, _voxelizer.VoxelBits);
             _material.SetBuffer(IdVoxelAlbedo, _voxelizer.VoxelAlbedo);
-            _material.SetBuffer(IdSurfacePlanes, _voxelizer.SurfacePlanes);
 
             _gpuBindingsDirty = false;
         }
@@ -559,18 +562,23 @@ namespace TSVoxelGIprototipe
 
         private void UpdateProbeAndVoxelOrigins(Vector3 focus, BoardPresentation boardPres, float spacing)
         {
+            float half = 0.5f * spacing;
             Vector3 probeExtent = new Vector3((_probeX - 1) * spacing, (_probeY - 1) * spacing, (_probeZ - 1) * spacing);
-            // Anchor ~30% below focus.y and ~70% above focus.y so tall castle walls & multi-story tavern roofs never clip
+            // Half-cell (+0.5 * spacing) lattice places probes in open room centers instead of Y=0 floors / integer walls.
+            // Anchor ~30% below focus.y and ~70% above focus.y so tall castle walls & multi-story tavern roofs never clip.
             Vector3Int desiredCell = new Vector3Int(
-                Mathf.FloorToInt((focus.x - probeExtent.x * 0.5f) / spacing),
-                Mathf.FloorToInt((focus.y - probeExtent.y * 0.30f) / spacing),
-                Mathf.FloorToInt((focus.z - probeExtent.z * 0.5f) / spacing));
+                Mathf.FloorToInt((focus.x - probeExtent.x * 0.5f - half) / spacing),
+                Mathf.FloorToInt((focus.y - probeExtent.y * 0.30f - half) / spacing),
+                Mathf.FloorToInt((focus.z - probeExtent.z * 0.5f - half) / spacing));
 
             if (!_gridInitialized)
             {
                 _probeGridCell = desiredCell;
                 _scrollOffset = Vector3Int.zero;
-                _probeOrigin = new Vector3(desiredCell.x * spacing, desiredCell.y * spacing, desiredCell.z * spacing);
+                _probeOrigin = new Vector3(
+                    desiredCell.x * spacing + half,
+                    desiredCell.y * spacing + half,
+                    desiredCell.z * spacing + half);
                 _gridInitialized = true;
                 _needsFullProbeReset = true;
                 ClearPriorityQueue();
@@ -581,7 +589,10 @@ namespace TSVoxelGIprototipe
                 if (delta.x != 0 || delta.y != 0 || delta.z != 0)
                 {
                     _probeGridCell = desiredCell;
-                    _probeOrigin = new Vector3(desiredCell.x * spacing, desiredCell.y * spacing, desiredCell.z * spacing);
+                    _probeOrigin = new Vector3(
+                        desiredCell.x * spacing + half,
+                        desiredCell.y * spacing + half,
+                        desiredCell.z * spacing + half);
                     _scrollOffset = new Vector3Int(
                         Mod(_scrollOffset.x + delta.x, _probeX),
                         Mod(_scrollOffset.y + delta.y, _probeY),
@@ -782,18 +793,86 @@ namespace TSVoxelGIprototipe
         {
             int filled = 0;
 
+            _stampEpoch++;
+            if (_stampEpoch == 0u)
+            {
+                Array.Clear(_batchStamp, 0, MaxProbeCount);
+                _stampEpoch = 1u;
+            }
+
             // A full warm-up already visits every slot. Later, reserve a quarter of
             // each burst for established lighting even while continuously panning.
             int regular = _warmupRemaining > 0 ? 0 : Math.Max(batchCount / 4, batchCount - _pqCount);
+
+            // On dense grids (>4096 probes, e.g. 1.0m spacing), split regular budget 65% Near-Focus Core
+            // (16x8x16 <= 2048 probes -> ~8-frame visible cycle) / 35% Full-Grid Sweep at zero extra ray cost.
+            if (regular > 0 && _probeCount > 4096)
+            {
+                int coreTarget = (regular * 65) / 100;
+                int fx = Mathf.Clamp(Mathf.RoundToInt((_lastFocus.x - _probeOrigin.x) / _activeSpacing), 0, _probeX - 1);
+                int fy = Mathf.Clamp(Mathf.RoundToInt((_lastFocus.y - _probeOrigin.y) / _activeSpacing), 0, _probeY - 1);
+                int fz = Mathf.Clamp(Mathf.RoundToInt((_lastFocus.z - _probeOrigin.z) / _activeSpacing), 0, _probeZ - 1);
+
+                int minX = Math.Max(0, fx - 8);
+                int maxX = Math.Min(_probeX, minX + 16);
+                minX = Math.Max(0, maxX - 16);
+
+                int minY = Math.Max(0, fy - 3);
+                int maxY = Math.Min(_probeY, minY + 8);
+                minY = Math.Max(0, maxY - 8);
+
+                int minZ = Math.Max(0, fz - 8);
+                int maxZ = Math.Min(_probeZ, minZ + 16);
+                minZ = Math.Max(0, maxZ - 16);
+
+                int coreX = maxX - minX;
+                int coreY = maxY - minY;
+                int coreZ = maxZ - minZ;
+                int coreCount = coreX * coreY * coreZ;
+
+                if (coreCount > 0)
+                {
+                    if (_coreCursor >= coreCount)
+                        _coreCursor %= coreCount;
+                    int corePlane = coreX * coreZ;
+                    int probePlane = _probeX * _probeZ;
+                    int maxCoreScan = Math.Min(coreCount, coreTarget * 3);
+
+                    for (int i = 0; i < maxCoreScan && filled < coreTarget; ++i)
+                    {
+                        int c = _coreCursor;
+                        _coreCursor++;
+                        if (_coreCursor >= coreCount)
+                            _coreCursor = 0;
+
+                        int cy = c / corePlane;
+                        int rem = c - cy * corePlane;
+                        int cz = rem / coreX;
+                        int cx = rem - cz * coreX;
+
+                        int sx = Mod(minX + cx + _scrollOffset.x, _probeX);
+                        int sy = Mod(minY + cy + _scrollOffset.y, _probeY);
+                        int sz = Mod(minZ + cz + _scrollOffset.z, _probeZ);
+                        uint idx = (uint)(sy * probePlane + sz * _probeX + sx);
+
+                        if (_inPriorityQueue[idx] || _batchStamp[idx] == _stampEpoch)
+                            continue;
+                        _batchStamp[idx] = _stampEpoch;
+                        _activeProbeBatch[filled++].Index = idx;
+                    }
+                }
+            }
+
             // Never wrap more than once. Pending slots are handled exclusively by
-            // the queue below, so no slot can appear in both parts of a batch.
+            // the queue below, and _batchStamp prevents any duplicate dispatch within a batch.
             int maxScan = Math.Min(_probeCount, batchCount * 3);
             for (int i = 0; i < maxScan && filled < regular; i++)
             {
                 uint idx = (uint)_batchCursor;
                 _batchCursor = (_batchCursor + 1) % _probeCount;
-                if (_inPriorityQueue[idx])
+                if (_inPriorityQueue[idx] || _batchStamp[idx] == _stampEpoch)
                     continue;
+                _batchStamp[idx] = _stampEpoch;
                 _activeProbeBatch[filled++].Index = idx;
             }
             while (filled < batchCount && _pqCount > 0)
@@ -803,6 +882,9 @@ namespace TSVoxelGIprototipe
                 _pqCount--;
                 if (_warmupRemaining > 0) _warmupRemaining--;
                 _inPriorityQueue[idx] = false;
+                if (_batchStamp[idx] == _stampEpoch)
+                    continue;
+                _batchStamp[idx] = _stampEpoch;
                 _activeProbeBatch[filled++].Index = idx;
             }
 
@@ -824,9 +906,9 @@ namespace TSVoxelGIprototipe
         {
             const float step = Voxelizer.VoxelSize * 4f; // 2.0m = exact 4-voxel delta
             return new Vector3(
-                Mathf.Round(v.x / step) * step + VoxelGridSeamBias,
-                Mathf.Round(v.y / step) * step + VoxelGridSeamBias,
-                Mathf.Round(v.z / step) * step + VoxelGridSeamBias);
+                Mathf.Round(v.x / step) * step + VoxelGridSeamBiasXZ,
+                Mathf.Round(v.y / step) * step + VoxelGridSeamBiasY,
+                Mathf.Round(v.z / step) * step + VoxelGridSeamBiasXZ);
         }
 
         private static int Mod(int x, int m)
@@ -890,6 +972,7 @@ namespace TSVoxelGIprototipe
                 Array.Clear(_lastTraceTime, 0, _probeCount);
                 _needsFullProbeReset = false;
                 _batchCursor = 0;
+                _coreCursor = 0;
             }
 
             DispatchDdgiStep(_activeState);

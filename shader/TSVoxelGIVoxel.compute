@@ -14,7 +14,6 @@ RWStructuredBuffer<uint> _TSVGI_VoxelBitsRW;
 RWStructuredBuffer<uint> _TSVGI_PreviousBits;
 RWStructuredBuffer<uint> _TSVGI_CoarseGridRW;
 RWStructuredBuffer<uint> _TSVGI_VoxelAlbedoRW;
-RWStructuredBuffer<uint> _TSVGI_SurfacePlanesRW;
 
 StructuredBuffer<uint> _TSVGI_ReprojectSrc;
 RWStructuredBuffer<uint> _TSVGI_ReprojectDst;
@@ -39,7 +38,6 @@ void CSClearVoxels(uint3 id : SV_DispatchThreadID)
     if (idx < TSVGI_VOXEL_COUNT)
     {
         if (_TSVGI_ClearSurfaceCache != 0) _TSVGI_VoxelAlbedoRW[idx] = 0u;
-        _TSVGI_SurfacePlanesRW[idx] = 0u;
         _TSVGI_FeedbackCandidates[idx] = 0u;
         _TSVGI_SurfaceLightRW[idx] = 0u;
     }

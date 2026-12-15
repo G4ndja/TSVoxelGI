@@ -19,7 +19,7 @@ namespace TSVoxelGIprototipe
     {
         public const string PluginGuid = "com.g4ndja.tsvoxelgiprototipe";
         public const string PluginName = "TSVoxelGIprototipe";
-        public const string PluginVersion = "0.4.7";
+        public const string PluginVersion = "0.5.0";
 
         private const float ConfigSaveDebounceSeconds = 0.4f;
         private static readonly Func<bool> IsNativeInputFieldActive = ResolveInputFieldActiveGetter();
@@ -27,6 +27,7 @@ namespace TSVoxelGIprototipe
         private ConfigEntry<KeyCode> _toggleKey;
         private ConfigEntry<bool> _migratedFromF6;
         private ConfigEntry<bool> _migratedVoxelBiasV2;
+        private ConfigEntry<bool> _migratedVoxelBiasV3;
         private ConfigEntry<bool> _migratedProbeSpacingSub2m;
         private ConfigEntry<string> _cfgLanguage;
         private ConfigEntry<float> _cfgWindowX;
@@ -106,8 +107,8 @@ namespace TSVoxelGIprototipe
             _cfgMultiBounce = Config.Bind("GI", "MultiBounce", 0.72f, new ConfigDescription("Recursive multi-bounce feedback factor.", new AcceptableValueRange<float>(0f, 0.90f)));
 
             _cfgHysteresis = Config.Bind("DDGI", "Hysteresis", 0.97f, new ConfigDescription("Time-normalized temporal stability factor for probes.", new AcceptableValueRange<float>(0.60f, 0.97f)));
-            _cfgNormalBias = Config.Bind("DDGI", "NormalBias", 0.55f, new ConfigDescription("Maximum sampling offset along the surface normal, in meters. Clipped against obstacles.", new AcceptableValueRange<float>(0.05f, 1.00f)));
-            _cfgViewBias = Config.Bind("DDGI", "ViewBias", 0.05f, new ConfigDescription("Camera view-ray bias (kept low for top-down isometric views to preserve roof/canopy shadows).", new AcceptableValueRange<float>(0f, 0.80f)));
+            _cfgNormalBias = Config.Bind("DDGI", "NormalBias", 0.22f, new ConfigDescription("Sampling offset along the geometric surface normal, in meters (capped proportionally to probe spacing).", new AcceptableValueRange<float>(0.05f, 1.00f)));
+            _cfgViewBias = Config.Bind("DDGI", "ViewBias", 0.16f, new ConfigDescription("Sampling offset along the camera view ray, in meters (capped proportionally to probe spacing).", new AcceptableValueRange<float>(0f, 0.80f)));
             _migratedVoxelBiasV2 = Config.Bind("DDGI", "MigratedVoxelBiasDefaultsV2", false, "Internal one-time migration upgrading legacy 0.25/0.12 and interim 0.60/0.40 biases + 0.94 stability to 0.55/0.05 and 0.97.");
             if (!_migratedVoxelBiasV2.Value)
             {
@@ -118,6 +119,19 @@ namespace TSVoxelGIprototipe
                 if (Mathf.Abs(_cfgHysteresis.Value - 0.94f) < 0.01f)
                     _cfgHysteresis.Value = 0.97f;
                 _migratedVoxelBiasV2.Value = true;
+            }
+            _migratedVoxelBiasV3 = Config.Bind("DDGI", "MigratedVoxelBiasDefaultsV3", false, "Internal one-time migration upgrading legacy 0.55/0.05, 0.60/0.40, and 0.25/0.12 biases to RTXGI spacing-proportional 0.22/0.16 defaults.");
+            if (!_migratedVoxelBiasV3.Value)
+            {
+                if (Mathf.Abs(_cfgNormalBias.Value - 0.55f) < 0.01f ||
+                    Mathf.Abs(_cfgNormalBias.Value - 0.60f) < 0.01f ||
+                    Mathf.Abs(_cfgNormalBias.Value - 0.25f) < 0.01f)
+                    _cfgNormalBias.Value = 0.22f;
+                if (Mathf.Abs(_cfgViewBias.Value - 0.05f) < 0.01f ||
+                    Mathf.Abs(_cfgViewBias.Value - 0.40f) < 0.01f ||
+                    Mathf.Abs(_cfgViewBias.Value - 0.12f) < 0.01f)
+                    _cfgViewBias.Value = 0.16f;
+                _migratedVoxelBiasV3.Value = true;
             }
             // Put 2.0f first in AcceptableValueList so BepInEx's internal Clamp() upgrades legacy 2.5f/3.0f configs to 2.0f
             _cfgProbeSpacing = Config.Bind("DDGI", "ProbeSpacing", 2.0f, new ConfigDescription("Distance between probes in meters (1.0, 1.5 or 2.0). GI Radius controls coverage.", new AcceptableValueList<float>(2.0f, 1.5f, 1.0f)));

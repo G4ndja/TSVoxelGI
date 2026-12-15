@@ -225,7 +225,7 @@ namespace TSVoxelGIprototipe
             GUILayout.EndHorizontal();
             GUILayout.BeginHorizontal();
             DrawDebugBtn(ru ? "Доверие к GI" : "Confidence", DebugViewMode.Confidence);
-            DrawDebugBtn(ru ? "Смещение" : "Bias", DebugViewMode.Bias);
+            DrawDebugBtn(ru ? "Гео-нормаль" : "Geo Normal", DebugViewMode.GeoNormal);
             GUILayout.EndHorizontal();
 
             GUILayout.Space(4f);
@@ -290,8 +290,8 @@ namespace TSVoxelGIprototipe
                 changed |= DrawRadiusSlider(ru ? "Радиус GI (м)" : "GI Radius (m)", ref _state.GiRadius, maxRad);
 
                 changed |= DrawSlider(6, ru ? "Стабильность" : "Stability", ref _state.Hysteresis, 0.60f, 0.97f, 0.97f, "F2");
-                changed |= DrawSlider(7, ru ? "Normal Bias" : "Normal Bias", ref _state.NormalBias, 0.05f, 1.00f, 0.55f, "F2");
-                changed |= DrawSlider(8, ru ? "View Bias" : "View Bias", ref _state.ViewBias, 0.0f, 0.80f, 0.05f, "F2");
+                changed |= DrawSlider(7, ru ? "Normal Bias" : "Normal Bias", ref _state.NormalBias, 0.05f, 1.00f, 0.22f, "F2");
+                changed |= DrawSlider(8, ru ? "View Bias" : "View Bias", ref _state.ViewBias, 0.0f, 0.80f, 0.16f, "F2");
 
                 GUILayout.Space(2f);
                 GUILayout.BeginHorizontal();

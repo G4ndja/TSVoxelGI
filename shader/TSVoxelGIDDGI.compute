@@ -12,7 +12,6 @@
 StructuredBuffer<uint> _TSVGI_VoxelBits;
 StructuredBuffer<uint> _TSVGI_CoarseGrid;
 StructuredBuffer<uint> _TSVGI_VoxelAlbedo;
-StructuredBuffer<uint> _TSVGI_SurfacePlanes;
 StructuredBuffer<uint> _TSVGI_SurfaceLight;
 
 StructuredBuffer<GiPointLight> _TSVGI_Lights;
@@ -71,6 +70,23 @@ bool IsVoxelSolid(int3 cell)
 {
     uint flat = VoxelFlatIndex(cell);
     return (_TSVGI_VoxelBits[flat >> 5] & (1u << (flat & 31u))) != 0u;
+}
+
+bool IsCellEnclosed(int3 c)
+{
+    static const int3 kDirs[6] = {
+        int3( 1,  0,  0), int3(-1,  0,  0),
+        int3( 0,  1,  0), int3( 0, -1,  0),
+        int3( 0,  0,  1), int3( 0,  0, -1)
+    };
+    [unroll]
+    for (int i = 0; i < 6; ++i)
+    {
+        int3 n = c + kDirs[i];
+        if (!IsCellInBounds(n) || !IsVoxelSolid(n))
+            return false;
+    }
+    return true;
 }
 
 float3 SafeInv(float3 d)
@@ -429,11 +445,11 @@ void CSRelocateActiveProbes(uint3 id : SV_DispatchThreadID)
     if (!IsCellInBounds(curCell))
         return;
 
-    // Already in an open voxel: preserve settle-lock (age >= 6) so probes never drift or shimmer
-    if (!IsVoxelSolid(curCell))
+    // Already in an open, non-enclosed voxel: preserve settle-lock (age >= 6) so probes never drift or shimmer
+    if (!IsVoxelSolid(curCell) && !IsCellEnclosed(curCell))
         return;
 
-    float3 maxOff = _TSVGI_ProbeSpacing.xyz * 0.48;
+    float3 maxOff = _TSVGI_ProbeSpacing.xyz * 0.40;
     int3 anchorCell = int3(floor((baseProbePos - _TSVGI_GridOriginSize.xyz) * invVoxelSize));
     float3 bestOffset = offset;
     float bestScore = 1e6;
@@ -448,13 +464,12 @@ void CSRelocateActiveProbes(uint3 id : SV_DispatchThreadID)
             for (int dx = -2; dx <= 2; ++dx)
             {
                 int3 c = anchorCell + int3(dx, dy, dz);
-                if (!IsCellInBounds(c) || IsVoxelSolid(c))
+                if (!IsCellInBounds(c) || IsVoxelSolid(c) || IsCellEnclosed(c))
                     continue;
 
-                // At sub-2.0m probe spacing (e.g. 1.0m -> maxOff = 0.48m), an adjacent open 0.50m voxel's center
-                // can be > 0.48m away while its safe interior (0.12..0.88) is easily reachable within maxOff!
-                float3 cellMin = _TSVGI_GridOriginSize.xyz + (float3(c) + 0.12) * voxelSize;
-                float3 cellMax = _TSVGI_GridOriginSize.xyz + (float3(c) + 0.88) * voxelSize;
+                // Safe interior clearance [0.22, 0.78] * voxelSize (11 cm from solid faces; fits inside 0.40 * spacing at 1.0m)
+                float3 cellMin = _TSVGI_GridOriginSize.xyz + (float3(c) + 0.22) * voxelSize;
+                float3 cellMax = _TSVGI_GridOriginSize.xyz + (float3(c) + 0.78) * voxelSize;
                 float3 cellCenter = (cellMin + cellMax) * 0.5;
                 float3 targetPos = clamp(baseProbePos + clamp(cellCenter - baseProbePos, -maxOff, maxOff), cellMin, cellMax);
                 float3 candOffset = targetPos - baseProbePos;
@@ -638,7 +653,10 @@ void CSRayTraceProbes(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThread
             float3 energy = float3(0.2126, 0.7152, 0.0722);
             float sunPower = dot(albedo * rawSun, energy);
             float lampPower = dot(torchBounceAlbedo * rawTorches, energy);
-            float scale = lerp(torchScale, sunBounceScale, sunPower / max(sunPower + lampPower, 1e-5));
+            float totalPower = sunPower + lampPower;
+            float scale = (totalPower > 1e-4)
+                ? lerp(torchScale, sunBounceScale, sunPower * rcp(totalPower))
+                : 1.0;
             float3 extra = max(0.0, observed * scale - directSurfRad);
             directSurfRad += 0.80 * extra;
         }
@@ -647,19 +665,22 @@ void CSRayTraceProbes(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThread
         float3 prevBounce = float3(0.0, 0.0, 0.0);
         if (multiBounce > 0.001)
         {
-            // hitPos already sits on the outer 0.50m voxel face, so cap secondary bounce bias
-            // to avoid over-shooting across narrow 2m corridors when screen NormalBias/ViewBias are high
-            float bounceNormalBias = min(_TSVGI_BlendParams.y, 0.35);
-            float bounceViewBias = min(_TSVGI_BlendParams.z, 0.20);
+            float spacing = _TSVGI_ProbeSpacing.x;
+            float bounceNormalBias = min(_TSVGI_BlendParams.y, spacing * 0.25);
+            float bounceViewBias = min(_TSVGI_BlendParams.z, spacing * 0.18);
             float3 bounceBias = hitNormal * bounceNormalBias - rayDir * bounceViewBias;
-            float3 safePos = ClipProbeBias(hitPos, bounceBias, hitNormal, _TSVGI_GridOriginSize,
-                _TSVGI_VoxelBits, _TSVGI_SurfacePlanes, true);
+            float maxBounceBias = spacing * 0.35;
+            float bLen = length(bounceBias);
+            if (bLen > maxBounceBias)
+                bounceBias *= maxBounceBias * rcp(bLen);
+            float3 bounceBiasedPos = hitPos + bounceBias;
             float confidence;
-            prevBounce = DDGISampleIrradianceBiased(hitPos, safePos, hitNormal,
+            prevBounce = DDGISampleIrradiance(
+                hitPos, bounceBiasedPos, hitNormal, hitNormal,
                 _TSVGI_ProbeOrigin.xyz, _TSVGI_ProbeSpacing.xyz, _TSVGI_ScrollOffset.xyz,
                 probeCounts, (uint)_TSVGI_AtlasLayout.x, _TSVGI_AtlasInvSize,
                 _TSVGI_IrradianceAtlasRO, _TSVGI_DistanceAtlasRO, sampler_TSVGI_IrradianceAtlasRO,
-                _TSVGI_ProbeStatesRO, 0.0, BiasClearance(hitPos, safePos, bounceBias), confidence);
+                _TSVGI_ProbeStatesRO, confidence);
             prevBounce *= confidence;
         }
 
@@ -678,6 +699,7 @@ groupshared float3 gs_RayDir[64];
 groupshared float3 gs_IrrTile[TSVGI_IRR_TILE][TSVGI_IRR_TILE];
 groupshared float  gs_ProbeHysteresis;
 groupshared uint   gs_SkipIrradiance;
+groupshared uint   gs_SettledProbe;
 
 [numthreads(8, 8, 1)]
 void CSBlendIrradianceAndRelocate(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThreadID)
@@ -701,6 +723,8 @@ void CSBlendIrradianceAndRelocate(uint3 groupId : SV_GroupID, uint3 localId : SV
     {
         float4 pState = _TSVGI_ProbeStatesRW[probeIdx];
         uint backfaceCount = 0u;
+        uint frontCount = 0u;
+        float sumFrontDist = 0.0;
         float closestFront = 1e6;
         float farthestFront = 0.0;
         float3 closestFrontDir = float3(0, 1, 0);
@@ -714,20 +738,25 @@ void CSBlendIrradianceAndRelocate(uint3 groupId : SV_GroupID, uint3 localId : SV
             }
             else
             {
+                frontCount++;
+                sumFrontDist += d;
                 if (d < closestFront) { closestFront = d; closestFrontDir = gs_RayDir[r]; }
                 if (d > farthestFront) { farthestFront = d; }
             }
         }
 
+        float voxelSize = _TSVGI_GridOriginSize.w;
         float backfaceRatio = (float)backfaceCount / max((float)numRays, 1.0);
+        float meanFrontDist = frontCount > 0u ? (sumFrontDist / (float)frontCount) : 0.0;
+        bool trappedHollow = (frontCount == 0u) ||
+            (farthestFront < 1.6 * voxelSize && meanFrontDist < 0.9 * voxelSize);
         float3 offset = pState.xyz;
         float age = pState.w; // <0 = trapped, 0.25 = freshly cleared, >=1.0 = valid
-        bool active = (backfaceRatio <= 0.25);
+        bool active = (backfaceRatio <= 0.25) && !trappedHollow;
 
         if (active && _TSVGI_BlendParams.w > 0.5 && age < 6.5)
         {
-            float3 maxOff = _TSVGI_ProbeSpacing.xyz * 0.48;
-            float voxelSize = _TSVGI_GridOriginSize.w;
+            float3 maxOff = _TSVGI_ProbeSpacing.xyz * 0.40;
             float invVoxelSize = rcp(voxelSize);
             int3 probeCounts = _TSVGI_ProbeGridDim.xyz;
             int3 sc = ProbeIndexToStorageCoord(probeIdx, probeCounts);
@@ -751,12 +780,13 @@ void CSBlendIrradianceAndRelocate(uint3 groupId : SV_GroupID, uint3 localId : SV
             if (tryMove)
             {
                 int3 candCell = int3(floor((baseProbePos + candOffset - _TSVGI_GridOriginSize.xyz) * invVoxelSize));
-                if (IsCellInBounds(candCell) && !IsVoxelSolid(candCell))
+                if (IsCellInBounds(candCell) && !IsVoxelSolid(candCell) && !IsCellEnclosed(candCell))
                     offset = candOffset;
             }
         }
 
         gs_SkipIrradiance = active ? 0u : 1u;
+        gs_SettledProbe = (age >= 4.5) ? 1u : 0u;
 
         float baseHyst = _TSVGI_ActiveProbeIndices[batchIdx].Retention;
         if (age < 0.8) gs_ProbeHysteresis = 0.0;        // First trace: instant real radiance (zero grey flash!)
@@ -805,9 +835,19 @@ void CSBlendIrradianceAndRelocate(uint3 groupId : SV_GroupID, uint3 localId : SV
             }
             else
             {
-                float3 prevLin = pow(max(prevEnc, 0.0), TSVGI_IRR_GAMMA);
-                float3 blendedLin = lerp(newIrr, prevLin, h);
-                outEnc = pow(max(blendedLin, 0.0), 1.0 / TSVGI_IRR_GAMMA);
+                float3 newEnc = pow(max(newIrr, 0.0), 1.0 / TSVGI_IRR_GAMMA);
+                float3 delta = newEnc - prevEnc;
+                float maxComp = max(abs(delta.r), max(abs(delta.g), abs(delta.b)));
+                // RTXGI probeIrradianceThreshold (0.25): react faster to real light changes
+                if (maxComp > 0.25)
+                    h = max(0.0, h - 0.25);
+                // RTXGI perceptual firefly damper: attenuate extreme single-frame 48-ray candle spikes
+                if (length(delta) > 0.65)
+                    newEnc = prevEnc + delta * 0.25;
+                // Floor steady-state hysteresis on settled probes (age >= 4.5) against sparse-cycle chatter
+                if (gs_SettledProbe != 0u)
+                    h = max(h, 0.72);
+                outEnc = lerp(newEnc, prevEnc, h);
             }
             _TSVGI_IrradianceAtlasRW[dst] = float4(outEnc, 1.0);
         }
@@ -851,7 +891,8 @@ void CSBlendDistance(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThreadI
     if (flatLocal < numRays)
     {
         float rawDist = _TSVGI_RayResultsRO[batchIdx * 64u + flatLocal].w;
-        gs_DistRay[flatLocal] = rawDist < 0.0 ? 0.0 : min(rawDist, maxDist);
+        float voxelMidBias = 0.35 * _TSVGI_GridOriginSize.w; // +0.175m (strictly < 0.50m wall thickness)
+        gs_DistRay[flatLocal] = rawDist < 0.0 ? 0.0 : min(rawDist + voxelMidBias, maxDist);
         gs_DistDir[flatLocal] = GetRotatedRayDir(flatLocal, numRays);
     }
     if (flatLocal == 0u)
@@ -860,9 +901,9 @@ void CSBlendDistance(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThreadI
         float age = _TSVGI_ProbeStatesRO[probeIdx].w;
         gs_SkipDist = (age < 0.8) ? 1u : 0u;
         float baseHyst = _TSVGI_ActiveProbeIndices[batchIdx].Retention;
-        if (age <= 2.0) gs_DistHysteresis = 0.0;
-        else if (age <= 4.5) gs_DistHysteresis = min(baseHyst, 0.75);
-        else gs_DistHysteresis = baseHyst;
+        if (age <= 2.0)      gs_DistHysteresis = 0.0;
+        else if (age <= 4.5) gs_DistHysteresis = max(min(baseHyst, 0.75), 0.65);
+        else                 gs_DistHysteresis = max(baseHyst, 0.93);
     }
     GroupMemoryBarrierWithGroupSync();
 

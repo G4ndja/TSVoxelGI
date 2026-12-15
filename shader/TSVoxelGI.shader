@@ -25,7 +25,6 @@ Shader "Hidden/TSVoxelGI/Pipeline"
 
             RWStructuredBuffer<uint> _TSVGI_VoxelBitsUAV : register(u1);
             RWStructuredBuffer<uint> _TSVGI_VoxelAlbedoUAV : register(u2);
-            RWStructuredBuffer<uint> _TSVGI_SurfacePlanesUAV : register(u3);
 
             struct v2f
             {
@@ -47,13 +46,11 @@ Shader "Hidden/TSVoxelGI/Pipeline"
             float4 VoxFrag(v2f i) : SV_Target
             {
                 float3 voxelPos = (i.worldPos - _TSVGI_GridOriginSize.xyz) / _TSVGI_GridOriginSize.w;
-                float3 planeN = cross(ddx(voxelPos), ddy(voxelPos));
                 int3 cell = int3(floor(voxelPos));
                 if (IsCellInBounds(cell))
                 {
                     uint flat = VoxelFlatIndex(cell);
                     InterlockedOr(_TSVGI_VoxelBitsUAV[flat >> 5], 1u << (flat & 31u));
-                    InterlockedMax(_TSVGI_SurfacePlanesUAV[flat], PackSurfacePlane(frac(voxelPos), planeN));
                     InterlockedMax(_TSVGI_VoxelAlbedoUAV[flat], PackAlbedoConfidence(_TSVGI_MeshAlbedo.rgb, 1u));
                 }
                 return 0;
@@ -80,7 +77,6 @@ Shader "Hidden/TSVoxelGI/Pipeline"
 
             RWStructuredBuffer<uint> _TSVGI_VoxelBitsUAV : register(u1);
             RWStructuredBuffer<uint> _TSVGI_VoxelAlbedoUAV : register(u2);
-            RWStructuredBuffer<uint> _TSVGI_SurfacePlanesUAV : register(u3);
 
             struct v2f
             {
@@ -102,13 +98,11 @@ Shader "Hidden/TSVoxelGI/Pipeline"
             float4 VoxFrag(v2f i) : SV_Target
             {
                 float3 voxelPos = (i.worldPos - _TSVGI_GridOriginSize.xyz) / _TSVGI_GridOriginSize.w;
-                float3 planeN = cross(ddx(voxelPos), ddy(voxelPos));
                 int3 cell = int3(floor(voxelPos));
                 if (IsCellInBounds(cell))
                 {
                     uint flat = VoxelFlatIndex(cell);
                     InterlockedOr(_TSVGI_VoxelBitsUAV[flat >> 5], 1u << (flat & 31u));
-                    InterlockedMax(_TSVGI_SurfacePlanesUAV[flat], PackSurfacePlane(frac(voxelPos), planeN));
                     InterlockedMax(_TSVGI_VoxelAlbedoUAV[flat], PackAlbedoConfidence(_TSVGI_MeshAlbedo.rgb, 1u));
                 }
                 return 0;
@@ -135,7 +129,6 @@ Shader "Hidden/TSVoxelGI/Pipeline"
 
             RWStructuredBuffer<uint> _TSVGI_VoxelBitsUAV : register(u1);
             RWStructuredBuffer<uint> _TSVGI_VoxelAlbedoUAV : register(u2);
-            RWStructuredBuffer<uint> _TSVGI_SurfacePlanesUAV : register(u3);
 
             struct v2f
             {
@@ -157,13 +150,11 @@ Shader "Hidden/TSVoxelGI/Pipeline"
             float4 VoxFrag(v2f i) : SV_Target
             {
                 float3 voxelPos = (i.worldPos - _TSVGI_GridOriginSize.xyz) / _TSVGI_GridOriginSize.w;
-                float3 planeN = cross(ddx(voxelPos), ddy(voxelPos));
                 int3 cell = int3(floor(voxelPos));
                 if (IsCellInBounds(cell))
                 {
                     uint flat = VoxelFlatIndex(cell);
                     InterlockedOr(_TSVGI_VoxelBitsUAV[flat >> 5], 1u << (flat & 31u));
-                    InterlockedMax(_TSVGI_SurfacePlanesUAV[flat], PackSurfacePlane(frac(voxelPos), planeN));
                     InterlockedMax(_TSVGI_VoxelAlbedoUAV[flat], PackAlbedoConfidence(_TSVGI_MeshAlbedo.rgb, 1u));
                 }
                 return 0;
@@ -186,6 +177,7 @@ Shader "Hidden/TSVoxelGI/Pipeline"
             #include "TSVoxelGICommon.hlsl"
 
             UNITY_DECLARE_DEPTH_TEXTURE(_CameraDepthTexture);
+            float4 _CameraDepthTexture_TexelSize;
             sampler2D _CameraGBufferTexture0;
             sampler2D _CameraGBufferTexture2;
             sampler2D _TSVGI_SceneCopy;
@@ -197,7 +189,6 @@ Shader "Hidden/TSVoxelGI/Pipeline"
             StructuredBuffer<float4> _TSVGI_ProbeStates;
             StructuredBuffer<uint> _TSVGI_VoxelBits;
             StructuredBuffer<uint> _TSVGI_VoxelAlbedo;
-            StructuredBuffer<uint> _TSVGI_SurfacePlanes;
 
             float4x4 _TSVGI_InvViewProj;
             float4 _TSVGI_GridOriginSize;
@@ -213,7 +204,7 @@ Shader "Hidden/TSVoxelGI/Pipeline"
             float4 _TSVGI_VanillaGround;
 
             float4 _TSVGI_CompositeParams; // x = giIntensity, y = ambientReplace, z = normalBias, w = viewBias
-            float4 _TSVGI_DebugParams;     // x = debugMode (0=Final,1=GIOnly,2=Voxels,3=Before,4=Confidence,5=Bias), y = hasExactGBufferAmbient, z = hasLightBaseline
+            float4 _TSVGI_DebugParams;     // x = debugMode (0=Final,1=GIOnly,2=Voxels,3=Before,4=Confidence,5=GeoNormal), y = hasExactGBufferAmbient, z = hasLightBaseline
 
             float3 SampleExactVanillaAmbient(float2 uv, float3 N, float3 albedo, float ao, float3 sceneRgb)
             {
@@ -286,6 +277,64 @@ Shader "Hidden/TSVoxelGI/Pipeline"
                 return worldH.xyz * rcp(worldH.w);
             }
 
+            // 5-tap cross min-raw-depth-difference geometric normal (Turanszki 2019 + Yuwen Wu 2019).
+            // Raw 1/z depth is affine on sloped planes (zero slope bias) and isolates macro geometry from normal maps.
+            float3 ReconstructWorldGeoNormal(float2 uv, float rawC, float3 worldPos, float3 V, float3 N_shading)
+            {
+                float2 t = _CameraDepthTexture_TexelSize.xy;
+                if (t.x <= 0.0 || t.y <= 0.0)
+                    return N_shading;
+
+                float2 uvL = uv - float2(t.x, 0.0);
+                float2 uvR = uv + float2(t.x, 0.0);
+                float2 uvD = uv - float2(0.0, t.y);
+                float2 uvU = uv + float2(0.0, t.y);
+
+                float dL = SAMPLE_DEPTH_TEXTURE_LOD(_CameraDepthTexture, float4(uvL, 0.0, 0.0));
+                float dR = SAMPLE_DEPTH_TEXTURE_LOD(_CameraDepthTexture, float4(uvR, 0.0, 0.0));
+                float dD = SAMPLE_DEPTH_TEXTURE_LOD(_CameraDepthTexture, float4(uvD, 0.0, 0.0));
+                float dU = SAMPLE_DEPTH_TEXTURE_LOD(_CameraDepthTexture, float4(uvU, 0.0, 0.0));
+
+                // Prevent clamped screen-edge taps from yielding zero-length vectors
+                float diffL = (uv.x >= t.x)       ? abs(dL - rawC) : 1e6;
+                float diffR = (uv.x <= 1.0 - t.x) ? abs(dR - rawC) : 1e6;
+                float diffD = (uv.y >= t.y)       ? abs(dD - rawC) : 1e6;
+                float diffU = (uv.y <= 1.0 - t.y) ? abs(dU - rawC) : 1e6;
+
+                bool useR = diffR < diffL;
+                bool useU = diffU < diffD;
+                float2 uvH = useR ? uvR : uvL;
+                float dH = useR ? dR : dL;
+                float2 uvV = useU ? uvU : uvD;
+                float dV = useU ? dU : dD;
+
+                #if defined(UNITY_REVERSED_Z)
+                    if (dH <= 1e-6 || dV <= 1e-6) return N_shading;
+                #else
+                    if (dH >= 0.999999 || dV >= 0.999999) return N_shading;
+                #endif
+
+                if (abs(_ZBufferParams.z) + abs(_ZBufferParams.w) > 1e-9)
+                {
+                    float zC = LinearEyeDepth(rawC);
+                    float invZC = rcp(max(zC, 0.1));
+                    if (abs(LinearEyeDepth(dH) - zC) * invZC > 0.08 || abs(LinearEyeDepth(dV) - zC) * invZC > 0.08)
+                        return N_shading;
+                }
+
+                float3 pH = ReconstructWorldPos(uvH * 2.0 - 1.0, dH);
+                float3 pV = ReconstructWorldPos(uvV * 2.0 - 1.0, dV);
+                float3 hVec = useR ? (pH - worldPos) : (worldPos - pH);
+                float3 vVec = useU ? (pV - worldPos) : (worldPos - pV);
+
+                float3 rawN = cross(vVec, hVec);
+                float len2 = dot(rawN, rawN);
+                if (len2 < 1e-12) return N_shading;
+                float3 nGeo = rawN * rsqrt(len2);
+                if (dot(nGeo, V) < 0.0) nGeo = -nGeo;
+                return nGeo;
+            }
+
             float4 CompFrag(v2f i) : SV_Target
             {
                 float4 sceneSample = tex2D(_TSVGI_SceneCopy, i.uv);
@@ -306,17 +355,25 @@ Shader "Hidden/TSVoxelGI/Pipeline"
 
                 float3 albedo = gb0.rgb;
                 float ao = gb0.a;
-                float3 N = gb2.rgb * 2.0 - 1.0;
-                float nLen = length(N);
+                float3 N_shading = gb2.rgb * 2.0 - 1.0;
+                float nLen = length(N_shading);
                 if (nLen < 1e-4)
                     return sceneSample;
-                N *= rcp(nLen);
+                N_shading *= rcp(nLen);
+
+                float3 toCam = _WorldSpaceCameraPos - worldPos;
+                float3 V = toCam * rcp(max(length(toCam), 1e-5));
+                float3 N_geo = ReconstructWorldGeoNormal(i.uv, rawDepth, worldPos, V, N_shading);
+
+                // Debug Mode 5: Geometric Normal (N_geo * 0.5 + 0.5)
+                if (debugMode == 5)
+                    return float4(N_geo * 0.5 + 0.5, sceneSample.a);
 
                 // Debug Mode 2: Voxel Grid + Live Surface Cache Visualization
                 if (debugMode == 2)
                 {
                     float voxelSize = _TSVGI_GridOriginSize.w;
-                    int3 cell = int3(floor((worldPos - N * (0.25 * voxelSize) - _TSVGI_GridOriginSize.xyz) / voxelSize));
+                    int3 cell = int3(floor((worldPos - N_geo * (0.25 * voxelSize) - _TSVGI_GridOriginSize.xyz) / voxelSize));
                     if (!IsCellInBounds(cell))
                         return float4(sceneSample.rgb * 0.25, sceneSample.a);
                     uint flat = VoxelFlatIndex(cell);
@@ -353,39 +410,24 @@ Shader "Hidden/TSVoxelGI/Pipeline"
                 if (edgeFade <= 1e-4 && debugMode == 0)
                     return sceneSample;
 
-                float3 V = normalize(_WorldSpaceCameraPos - worldPos);
                 float spacing = _TSVGI_ProbeSpacing.x;
-                float3 bias = N * min(_TSVGI_CompositeParams.z, max(0.56, spacing * 0.55))
-                            + V * min(_TSVGI_CompositeParams.w, spacing * 0.35);
-                float3 safeBiasedPos = ClipProbeBias(worldPos, bias, N, _TSVGI_GridOriginSize,
-                    _TSVGI_VoxelBits, _TSVGI_SurfacePlanes, true);
-                if (debugMode == 5)
-                {
-                    float ratio = saturate(length(safeBiasedPos - worldPos) / max(length(bias), 1e-5));
-                    return float4(1.0 - ratio, ratio, 0.0, sceneSample.a);
-                }
-                // Only for a visible receiver whose bias was clipped immediately
-                // inside the conservative shell around its own geometry.
-                float cellSize = _TSVGI_GridOriginSize.w;
-                float receiverDepth = 0.0;
-                if (length(safeBiasedPos - worldPos) < min(cellSize, length(bias) - 0.0001) && dot(N, V) > 0)
-                {
-                    int3 owner = int3(floor((worldPos - N * (cellSize * 0.15) - _TSVGI_GridOriginSize.xyz) / cellSize));
-                    if (IsCellInBounds(owner))
-                    {
-                        uint idx = VoxelFlatIndex(owner);
-                        if ((_TSVGI_VoxelBits[idx >> 5] & (1u << (idx & 31u))) != 0u)
-                            receiverDepth = cellSize;
-                    }
-                }
+                float effNormalBias = min(_TSVGI_CompositeParams.z, spacing * 0.28);
+                float effViewBias = min(_TSVGI_CompositeParams.w, spacing * 0.25);
+                float3 bias = N_geo * effNormalBias + V * effViewBias;
+                float maxTotalBias = min(spacing * 0.38, 0.65);
+                float biasLen = length(bias);
+                if (biasLen > maxTotalBias)
+                    bias *= maxTotalBias * rcp(biasLen);
+                float3 biasedPos = worldPos + bias;
+
                 int3 scrollInt = int3(round(_TSVGI_ScrollOffset.xyz));
                 float probeReadyConf;
-                float3 giIrr = DDGISampleIrradianceBiased(
-                    worldPos, safeBiasedPos, N,
+                float3 giIrr = DDGISampleIrradiance(
+                    worldPos, biasedPos, N_geo, N_shading,
                     _TSVGI_ProbeOrigin.xyz, _TSVGI_ProbeSpacing.xyz, scrollInt,
                     probeCounts, probesPerRow, _TSVGI_AtlasInvSize,
                     _TSVGI_IrradianceAtlas, _TSVGI_DistanceAtlas, sampler_TSVGI_IrradianceAtlas,
-                    _TSVGI_ProbeStates, receiverDepth, BiasClearance(worldPos, safeBiasedPos, bias), probeReadyConf);
+                    _TSVGI_ProbeStates, probeReadyConf);
 
                 // Smoothly blend out if surrounding probes haven't completed first trace yet (zero pop-in!)
                 float effFade = edgeFade * probeReadyConf;
@@ -396,7 +438,7 @@ Shader "Hidden/TSVoxelGI/Pipeline"
                 if (debugMode == 1)
                     return float4(giIrr * _TSVGI_CompositeParams.x * effFade, sceneSample.a);
 
-                float3 exactVanillaAmb = SampleExactVanillaAmbient(i.uv, N, albedo, ao, sceneSample.rgb);
+                float3 exactVanillaAmb = SampleExactVanillaAmbient(i.uv, N_shading, albedo, ao, sceneSample.rgb);
                 float3 directEst = ExtractDirectLighting(sceneSample.rgb, exactVanillaAmb * (_TSVGI_CompositeParams.y * effFade));
                 float3 giContrib = giIrr * albedo * ao * (_TSVGI_CompositeParams.x * effFade);
 
@@ -420,6 +462,7 @@ Shader "Hidden/TSVoxelGI/Pipeline"
             #include "TSVoxelGICommon.hlsl"
 
             UNITY_DECLARE_DEPTH_TEXTURE(_CameraDepthTexture);
+            float4 _CameraDepthTexture_TexelSize;
             sampler2D _CameraGBufferTexture0;
             sampler2D _CameraGBufferTexture2;
             StructuredBuffer<uint> _TSVGI_VoxelBits;
@@ -490,6 +533,70 @@ Shader "Hidden/TSVoxelGI/Pipeline"
                 return false;
             }
 
+            float3 ReconstructWorldPos(float2 ndc, float rawDepth)
+            {
+                #if !defined(UNITY_REVERSED_Z)
+                    rawDepth = lerp(UNITY_NEAR_CLIP_VALUE, 1.0, rawDepth);
+                #endif
+                float4 worldH = mul(_TSVGI_InvViewProj, float4(ndc, rawDepth, 1.0));
+                return worldH.xyz * rcp(worldH.w);
+            }
+
+            float3 ReconstructWorldGeoNormal(float2 uv, float rawC, float3 worldPos, float3 V, float3 N_shading)
+            {
+                float2 t = _CameraDepthTexture_TexelSize.xy;
+                if (t.x <= 0.0 || t.y <= 0.0)
+                    return N_shading;
+
+                float2 uvL = uv - float2(t.x, 0.0);
+                float2 uvR = uv + float2(t.x, 0.0);
+                float2 uvD = uv - float2(0.0, t.y);
+                float2 uvU = uv + float2(0.0, t.y);
+
+                float dL = SAMPLE_DEPTH_TEXTURE_LOD(_CameraDepthTexture, float4(uvL, 0.0, 0.0));
+                float dR = SAMPLE_DEPTH_TEXTURE_LOD(_CameraDepthTexture, float4(uvR, 0.0, 0.0));
+                float dD = SAMPLE_DEPTH_TEXTURE_LOD(_CameraDepthTexture, float4(uvD, 0.0, 0.0));
+                float dU = SAMPLE_DEPTH_TEXTURE_LOD(_CameraDepthTexture, float4(uvU, 0.0, 0.0));
+
+                float diffL = (uv.x >= t.x)       ? abs(dL - rawC) : 1e6;
+                float diffR = (uv.x <= 1.0 - t.x) ? abs(dR - rawC) : 1e6;
+                float diffD = (uv.y >= t.y)       ? abs(dD - rawC) : 1e6;
+                float diffU = (uv.y <= 1.0 - t.y) ? abs(dU - rawC) : 1e6;
+
+                bool useR = diffR < diffL;
+                bool useU = diffU < diffD;
+                float2 uvH = useR ? uvR : uvL;
+                float dH = useR ? dR : dL;
+                float2 uvV = useU ? uvU : uvD;
+                float dV = useU ? dU : dD;
+
+                #if defined(UNITY_REVERSED_Z)
+                    if (dH <= 1e-6 || dV <= 1e-6) return N_shading;
+                #else
+                    if (dH >= 0.999999 || dV >= 0.999999) return N_shading;
+                #endif
+
+                if (abs(_ZBufferParams.z) + abs(_ZBufferParams.w) > 1e-9)
+                {
+                    float zC = LinearEyeDepth(rawC);
+                    float invZC = rcp(max(zC, 0.1));
+                    if (abs(LinearEyeDepth(dH) - zC) * invZC > 0.08 || abs(LinearEyeDepth(dV) - zC) * invZC > 0.08)
+                        return N_shading;
+                }
+
+                float3 pH = ReconstructWorldPos(uvH * 2.0 - 1.0, dH);
+                float3 pV = ReconstructWorldPos(uvV * 2.0 - 1.0, dV);
+                float3 hVec = useR ? (pH - worldPos) : (worldPos - pH);
+                float3 vVec = useU ? (pV - worldPos) : (worldPos - pV);
+
+                float3 rawN = cross(vVec, hVec);
+                float len2 = dot(rawN, rawN);
+                if (len2 < 1e-12) return N_shading;
+                float3 nGeo = rawN * rsqrt(len2);
+                if (dot(nGeo, V) < 0.0) nGeo = -nGeo;
+                return nGeo;
+            }
+
             float4 FbFrag(v2f i) : SV_Target
             {
                 float2 sampleUv = saturate(i.uv + _TSVGI_FeedbackParams.xy);
@@ -501,21 +608,21 @@ Shader "Hidden/TSVoxelGI/Pipeline"
                 #endif
 
                 float2 ndc = sampleUv * 2.0 - 1.0;
-                #if !defined(UNITY_REVERSED_Z)
-                    rawDepth = lerp(UNITY_NEAR_CLIP_VALUE, 1.0, rawDepth);
-                #endif
-                float4 worldH = mul(_TSVGI_InvViewProj, float4(ndc, rawDepth, 1.0));
-                float3 worldPos = worldH.xyz * rcp(worldH.w);
+                float3 worldPos = ReconstructWorldPos(ndc, rawDepth);
 
                 float4 gb0 = tex2D(_CameraGBufferTexture0, sampleUv);
                 float4 gb2 = tex2D(_CameraGBufferTexture2, sampleUv);
-                float3 N = gb2.rgb * 2.0 - 1.0;
-                float nLen = length(N);
+                float3 N_shading = gb2.rgb * 2.0 - 1.0;
+                float nLen = length(N_shading);
                 if (nLen < 1e-4) return 0;
-                N *= rcp(nLen);
+                N_shading *= rcp(nLen);
+
+                float3 toCam = _WorldSpaceCameraPos - worldPos;
+                float3 V = toCam * rcp(max(length(toCam), 1e-5));
+                float3 N_geo = ReconstructWorldGeoNormal(sampleUv, rawDepth, worldPos, V, N_shading);
 
                 int3 cell;
-                if (!TryFindSolidCell(worldPos, N, _TSVGI_GridOriginSize.w, cell))
+                if (!TryFindSolidCell(worldPos, N_geo, _TSVGI_GridOriginSize.w, cell))
                     return 0;
                 float3 rel = (worldPos - _TSVGI_GridOriginSize.xyz) / _TSVGI_GridOriginSize.w;
                 float3 delta = rel - float3(cell) - 0.5;
@@ -537,12 +644,17 @@ Shader "Hidden/TSVoxelGI/Pipeline"
                     (1.0 - smoothstep(0.09, 0.35, max(spec.r, max(spec.g, spec.b))));
                 float3 diffuse = min(gain, gb0.rgb * 2.5) * matte;
                 // Only the buffer recorded before reflections can confirm emission.
-                float3 ambient = EvalAnalyticalAmbient(N, _TSVGI_VanillaSky.rgb,
+                float3 ambient = EvalAnalyticalAmbient(N_shading, _TSVGI_VanillaSky.rgb,
                     _TSVGI_VanillaEquator.rgb, _TSVGI_VanillaGround.rgb);
                 float3 baked = tex2D(_TSVGI_GBufferAmbientCopy, sampleUv).rgb;
                 float3 emission = max(0.0, baked - max(0.35, 2.0 * ambient * gb0.rgb * max(1.0, _TSVGI_VanillaSky.w)));
                 float3 outgoing = diffuse + min(emission, 4.0);
-                InterlockedMax(_TSVGI_SurfaceLightRW[idx], PackSurfaceLight(outgoing, N, rank));
+                float outLuma = dot(outgoing, float3(0.2126, 0.7152, 0.0722));
+                if (outLuma > 0.015)
+                {
+                    uint lightRank = clamp((uint)round(saturate(sqrt(outLuma * 0.25)) * 126.0) + 1u, 1u, 127u);
+                    InterlockedMax(_TSVGI_SurfaceLightRW[idx], PackSurfaceLight(outgoing, N_geo, lightRank));
+                }
                 return 0;
             }
             ENDCG

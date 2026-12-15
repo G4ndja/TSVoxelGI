@@ -12,7 +12,7 @@ namespace TSVoxelGIprototipe
 {
     /// <summary>
     /// GPU 3-axis indirect mesh voxelizer for TaleSpire boards (192x64x192 @ 0.5m = 96x32x96m).
-    /// Stores occupancy, a representative surface plane and diffuse albedo.
+    /// Stores solid occupancy and diffuse albedo.
     /// The reprojection scratch buffer doubles as the screen sample reduction target.
     /// </summary>
     internal sealed class Voxelizer : IDisposable
@@ -66,7 +66,6 @@ namespace TSVoxelGIprototipe
         private static readonly int IdVoxelBitsRO = Shader.PropertyToID("_TSVGI_VoxelBitsRO");
         private static readonly int IdCoarseGridRW = Shader.PropertyToID("_TSVGI_CoarseGridRW");
         private static readonly int IdVoxelAlbedoRW = Shader.PropertyToID("_TSVGI_VoxelAlbedoRW");
-        private static readonly int IdSurfacePlanesRW = Shader.PropertyToID("_TSVGI_SurfacePlanesRW");
 
         private static readonly int IdClearSurfaceCache = Shader.PropertyToID("_TSVGI_ClearSurfaceCache");
         private static readonly int IdPruneEmptyCache = Shader.PropertyToID("_TSVGI_PruneEmptyCache");
@@ -114,7 +113,6 @@ namespace TSVoxelGIprototipe
         private ComputeBuffer _voxelBits;
         private ComputeBuffer _coarseGrid;
         private ComputeBuffer _voxelAlbedo;
-        private ComputeBuffer _surfacePlanes;
         private ComputeBuffer _voxelScratch;
         private static readonly int IdSurfaceLightRW = Shader.PropertyToID("_TSVGI_SurfaceLightRW");
         private ComputeBuffer _surfaceLight;
@@ -158,7 +156,6 @@ namespace TSVoxelGIprototipe
         public ComputeBuffer VoxelBits => _voxelBits;
         public ComputeBuffer CoarseGrid => _coarseGrid;
         public ComputeBuffer VoxelAlbedo => _voxelAlbedo;
-        public ComputeBuffer SurfacePlanes => _surfacePlanes;
         public Vector3 GridOrigin { get; private set; }
         public bool HasValidVoxels { get; private set; }
         public int LastZoneCount { get; private set; }
@@ -183,7 +180,6 @@ namespace TSVoxelGIprototipe
                 _voxelBits = new ComputeBuffer(VoxelCount / 32, sizeof(uint), ComputeBufferType.Structured);
                 _coarseGrid = new ComputeBuffer(CoarseCount, sizeof(uint), ComputeBufferType.Structured);
                 _voxelAlbedo = new ComputeBuffer(VoxelCount, sizeof(uint), ComputeBufferType.Structured);
-                _surfacePlanes = new ComputeBuffer(VoxelCount, sizeof(uint), ComputeBufferType.Structured);
                 _surfaceLight = new ComputeBuffer(VoxelCount, sizeof(uint), ComputeBufferType.Structured);
                 _voxelScratch = new ComputeBuffer(VoxelCount, sizeof(uint), ComputeBufferType.Structured);
 
@@ -214,7 +210,6 @@ namespace TSVoxelGIprototipe
             _voxelCs.SetBuffer(_kClear, IdVoxelBitsRW, _voxelBits);
             _voxelCs.SetBuffer(_kClear, IdCoarseGridRW, _coarseGrid);
             _voxelCs.SetBuffer(_kClear, IdVoxelAlbedoRW, _voxelAlbedo);
-            _voxelCs.SetBuffer(_kClear, IdSurfacePlanesRW, _surfacePlanes);
 
             _voxelCs.SetBuffer(_kClear, IdFeedbackCandidates, _voxelScratch);
             _voxelCs.SetBuffer(_kClear, IdSurfaceLightRW, _surfaceLight);
@@ -680,7 +675,7 @@ namespace TSVoxelGIprototipe
                 return ref entry;
             }
 
-            var mesh = renderer.OccluderMesh != null ? renderer.OccluderMesh : renderer.Mesh;
+            var mesh = renderer.Mesh != null ? renderer.Mesh : renderer.OccluderMesh;
             if (mesh == null || mesh.subMeshCount <= 0)
                 return ref entry;
 
@@ -711,7 +706,6 @@ namespace TSVoxelGIprototipe
             _cmdVoxelize.ClearRandomWriteTargets();
             _cmdVoxelize.SetRandomWriteTarget(1, _voxelBits, false);
             _cmdVoxelize.SetRandomWriteTarget(2, _voxelAlbedo, false);
-            _cmdVoxelize.SetRandomWriteTarget(3, _surfacePlanes, false);
 
             int offset = 0;
             int argStride = GraphicsBuffer.IndirectDrawIndexedArgs.size;
@@ -804,7 +798,6 @@ namespace TSVoxelGIprototipe
             _voxelBits?.Release();
             _coarseGrid?.Release();
             _voxelAlbedo?.Release();
-            _surfacePlanes?.Release();
             _voxelScratch?.Release();
             _surfaceLight?.Release();
             _offsetBuffer?.Release();
@@ -815,7 +808,6 @@ namespace TSVoxelGIprototipe
             _voxelBits = null;
             _coarseGrid = null;
             _voxelAlbedo = null;
-            _surfacePlanes = null;
             _voxelScratch = null;
             _surfaceLight = null;
             _offsetBuffer = null;

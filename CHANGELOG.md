@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.5.0
+
+### English
+- **True Soft Diffuse GI (Fixed Glossy Relief & Normal-Map Artifacts)**: Separated flat depth-reconstructed geometric normals (for surface biasing, visibility, and voxel face lookup) from per-pixel normal maps (used strictly for directional irradiance lookup), eliminating glossy yellow/black streaks on plaster walls, wood grain, and stone mortar.
+- **Unified Smooth Probe Blending & Spacing-Aware Bias**: Replaced dual linear/perceptual switching and per-voxel plane clipping with a unified RTXGI perceptual blend and spacing-proportional default biases (auto-migrated), removing blocky discontinuities, pitch-black pillar caps, and grazing mortar cracks while preserving solid wall-leak protection and reducing VRAM usage.
+- **Seamless Sunlit Roads, Floors & Hollow-Cavity Filtering**: Added vertical voxel seam alignment, visual-mesh voxelization fallback, half-cell probe grid centering, and enclosed hollow-cavity probe deactivation so flat cobblestone roads and terrain tiles stay smoothly lit without black holes or missing tiles.
+- **Faster Visible-Area Convergence & Stable Shadows**: Added focus-core round-robin probe scheduling so visible probes near the camera refresh much faster at `1.0 m` spacing with zero extra GPU cost, along with stabilized distance history and perceptual firefly suppression.
+- **Cleaner Screen-Space Surface Cache & `Geo Normal` Debug View**: Prevented dark/glossy pixels from erasing bright emissive or diffuse surface-cache entries, eliminated `TorchBounce` slider cross-talk on unattributed surfaces, and replaced the `Bias` debug view with `Geo Normal` (`Гео-нормаль`).
+
+### Русский
+- **Настоящий мягкий диффузный GI (исправлен глянцевый рельеф и артефакты карт нормалей)**: Плоские геометрические нормали из буфера глубины (для смещения выборки, видимости и привязки граней вокселей) отделены от детальных карт нормалей (используются только при чтении освещённости) — это полностью убрало глянцевые жёлто-чёрные разводы на штукатурке, древесине и каменной кладке.
+- **Единое плавное смешивание проб и адаптивное смещение**: Двойное переключение режимов смешивания и повоксельная отсечка плоскостей заменены единым перцептивным смешиванием в стиле RTXGI и пропорциональными шагу базовыми смещениями (с автомиграцией) — исчезли резкие ступеньки, чёрные верхушки колонн и тёмные швы на стенах при сохранении защиты от протечек и снижении расхода видеопамяти.
+- **Ровные освещённые дороги, полы и защита от полых полостей**: Добавлено вертикальное выравнивание швов воксельной сетки, приоритет визуального меша при вокселизации, полуячеечное центрирование проб и отключение проб внутри замкнутых полостей — мощёные дороги и плитки больше не покрываются чёрными провалами и пропусками.
+- **Быстрое обновление видимой области и стабильные тени**: Добавлено приоритетное планирование проб вокруг центра камеры (видимые пробы обновляются в разы быстрее при шаге `1.0 м` без роста нагрузки на GPU), усилена стабильность истории расстояний и возвращено подавление «светлячков».
+- **Улучшенный экранный кэш поверхностей и режим отладки `Гео-нормаль`**: Тёмные и глянцевые пиксели больше не затирают яркие поверхности в кэше, устранено влияние ползунка `Отскок огня` на посторонний свет, а режим отладки `Смещение` заменён на `Гео-нормаль`.
+
 ## v0.4.7
 
 ### English

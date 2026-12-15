@@ -9,7 +9,7 @@ namespace TSVoxelGIprototipe
         Voxels = 2,
         Before = 3,
         Confidence = 4,
-        Bias = 5
+        GeoNormal = 5
     }
 
     internal enum GiStatusKind : byte
@@ -36,8 +36,8 @@ namespace TSVoxelGIprototipe
         public float MultiBounce = 0.72f;
 
         public float Hysteresis = 0.97f;
-        public float NormalBias = 0.55f;
-        public float ViewBias = 0.05f;
+        public float NormalBias = 0.22f;
+        public float ViewBias = 0.16f;
         public float ProbeSpacing = 2.0f;
         public int GiRadius = 32;
         public int ActiveProbeCount, ActiveRadius;
@@ -72,8 +72,8 @@ namespace TSVoxelGIprototipe
             TorchBounce = 1.50f;
             MultiBounce = 0.72f;
             Hysteresis = 0.97f;
-            NormalBias = 0.55f;
-            ViewBias = 0.05f;
+            NormalBias = 0.22f;
+            ViewBias = 0.16f;
             ProbeSpacing = 2.0f;
             GiRadius = 32;
             ProbesPerFrame = 384;

@@ -14,7 +14,7 @@ public class VoxelRegression
     readonly List<ComputeBuffer> bufs = new List<ComputeBuffer>();
     readonly List<Object> toDestroy = new List<Object>();
     uint[] bits = new uint[V / 32], coarse = new uint[V / 64];
-    ComputeBuffer occ, low, states, planes, alb, candidates, surfaceLight;
+    ComputeBuffer occ, low, states, alb, candidates, surfaceLight;
     RenderTexture irr, dist, target;
     Material mat; ComputeShader dd; AssetBundle bundle;
     struct BatchEntry
@@ -102,7 +102,7 @@ public class VoxelRegression
         low.SetData(coarse);
     }
     int flat = 32 + X * (32 + Z * 16);
-    float Sample(Vector3 pos, int pass = 3, int debug = 1, float view = 0f, float normal = .55f)
+    float Sample(Vector3 pos, int pass = 3, int debug = 1, float view = 0f, float normal = .22f)
     {
         var M = Matrix4x4.zero;
         M.SetColumn(3, new Vector4(pos.x, pos.y, pos.z, 1));
@@ -153,12 +153,10 @@ public class VoxelRegression
         occ = Buf(bits.Length);
         low = Buf(coarse.Length);
         states = Buf(P, 16);
-        planes = Buf(V);
         alb = Buf(V);
         candidates = Buf(V);
         surfaceLight = Buf(V);
         var zero = new uint[V];
-        planes.SetData(zero);
         candidates.SetData(zero);
         surfaceLight.SetData(zero);
         alb.SetData(zero);
@@ -172,7 +170,6 @@ public class VoxelRegression
         mat.SetBuffer(T + "ProbeStates", states);
         mat.SetBuffer(T + "VoxelBits", occ);
         mat.SetBuffer(T + "VoxelAlbedo", alb);
-        mat.SetBuffer(T + "SurfacePlanes", planes);
         mat.SetTexture(T + "IrradianceAtlas", irr);
         mat.SetTexture(T + "DistanceAtlas", dist);
         Tex("_CameraDepthTexture", new Color(.5f, 0, 0, 1));
@@ -197,8 +194,8 @@ public class VoxelRegression
         mat.SetVector(T + "FeedbackParams", new Vector4(0, 0, 1, 0));
         var mid = new Vector3(.25f, .25f, .25f);
         Check(Mathf.Abs(Sample(mid) - 1) < .001f && Mathf.Abs(Sample(mid, 3, 0) - .5f) < .001f, "Constant field");
-        Check(Sample(mid, 3, 4) > .99f && Sample(mid, 3, 5) < .001f, "Confidence and unclipped bias");
-        Log($"constant GI={Sample(mid):G6} final={Sample(mid, 3, 0):G6} before={Sample(mid, 3, 3):G6}");
+        Check(Sample(mid, 3, 4) > .99f && Mathf.Abs(Sample(mid, 3, 5) - .8f) < .01f, "Confidence and Geo Normal");
+        Log($"constant GI={Sample(mid):G6} final={Sample(mid, 3, 0):G6} before={Sample(mid, 3, 3):G6} geoN.r={Sample(mid, 3, 5):G4}");
         foreach (float age in new[] { .25f, -1, 12 })
         {
             Age(age);
@@ -206,55 +203,64 @@ public class VoxelRegression
             Check(Mathf.Abs(Sample(mid, 3, 4) - (age < 1 ? 0 : 1)) < .001f, "Probe confidence");
             Log($"age={age} GI={Sample(mid):G6} final={Sample(mid, 3, 0):G6}");
         }
+        // Confirmed inactive wall probes must preserve corner confidence while active room probes exist.
+        var cornerStates = new Vector4[P];
+        for (int py = 0; py < 10; ++py)
+        for (int pz = 0; pz < 32; ++pz)
+        for (int px = 0; px < 32; ++px)
+            cornerStates[px + 32 * (pz + 32 * py)].w = px == 16 ? -1f : 12f;
+        states.SetData(cornerStates);
+        Check(Sample(mid, 3, 4) > .99f && Mathf.Abs(Sample(mid) - 1f) < .001f, "Inactive wall probes eroded corner confidence");
+
+        // Wall-leak guard: when all indoor probes are inactive and only an occluded probe behind the wall
+        // remains active, smoothstep(0, 0.002, sumWeight) must prevent normalizing its ~2.5e-5 weight to 1.0.
         Fill(dist, new Color(.1f, .01f, 0, 1));
-        Check(Mathf.Abs(Sample(mid, 3, 0) - .1f) < .001f, "Fully blocked stencil");
-        Log($"blocked valid probes GI={Sample(mid):G6} final={Sample(mid, 3, 0):G6}");
+        for (int i = 0; i < P; ++i) cornerStates[i].w = -1f;
+        cornerStates[16 + 32 * (16 + 32 * 3)].w = 12f;
+        states.SetData(cornerStates);
+        float leaked = Sample(mid, 3, 1);
+        Log($"wall-leak guard behind-wall occluded GI={leaked:G6}");
+        Check(leaked < .005f, "Occluded probe behind wall leaked past wall-leak guard");
+        Age(12);
         Fill(dist, new Color(3, 9, 0, 1));
         // Lower 4 layers dim, upper 6 bright. Identical probes across X/Z.
         var dim = RT(W, H, RenderTextureFormat.ARGBHalf);
-        // All eight probes are equally visible across the two Y layers.
-        // The receiver normal is horizontal, so the brighter and darker
-        // layers should contribute in proportion to the interpolated area.
+        // Official RTXGI perceptual blend (pow(2.5) average -> result^2) must match the exact
+        // wrap-weighted analytical expectation and stay symmetric around 0.5 with zero discontinuity.
         Fill(dim, Color.black);
         Graphics.CopyTexture(dim, 0, 0, 0, 0, W, H * 4 / 10, irr, 0, 0, 0, 0);
         Tex("_CameraGBufferTexture2", new Color(1, .5f, .5f, 1));
-        foreach (float fraction in new[] { .25f, .5f, .75f })
+        float[] mixedVals = new float[3];
+        float[] fractions = { .25f, .5f, .75f };
+        for (int fi = 0; fi < fractions.Length; ++fi)
         {
+            float fraction = fractions[fi];
             float mixed = Sample(new Vector3(.5f, fraction, .5f), 3, 1, 0, 0);
-            Log($"color mixed fraction={fraction:G4} received={mixed:G5}");
-            Check(Mathf.Abs(mixed - fraction) < .025f, "Visible light lost to interpolation");
+            mixedVals[fi] = mixed;
+            float d0 = Mathf.Sqrt(.5f + fraction * fraction);
+            float d1 = Mathf.Sqrt(.5f + (1f - fraction) * (1f - fraction));
+            float w0 = ((.5f + .25f / d0) * (.5f + .25f / d0) + .2f + (.5f - .25f / d0) * (.5f - .25f / d0) + .2f) * (1f - fraction);
+            float w1 = ((.5f + .25f / d1) * (.5f + .25f / d1) + .2f + (.5f - .25f / d1) * (.5f - .25f / d1) + .2f) * fraction;
+            float p = w1 / (w0 + w1);
+            float expected = p * p;
+            Log($"perceptual mixed fraction={fraction:G4} received={mixed:G5} expected={expected:G5}");
+            Check(Mathf.Abs(mixed - expected) < .002f, "RTXGI perceptual interpolation mismatch");
         }
-        Tex("_CameraGBufferTexture2", new Color(.8f, .9f, .5f, 1));
-        Fill(dim, new Color(.42f, .42f, .42f, 1));
-        Graphics.CopyTexture(dim, 0, 0, 0, 0, W, H * 4 / 10, irr, 0, 0, 0, 0);
-        var a = new Vector3(.169f, .25f, .25f);
-        var b = new Vector3(.171f, .25f, .25f);
-        Log($"2mm open {Sample(a):G7} {Sample(b):G7}");
-        Layout(new Vector3Int(1, 1, 0));
-        Check(Mathf.Abs(Sample(a) - Sample(b)) < .01f, "Corner discontinuity");
-        Log($"2mm at corner {Sample(a):G7} {Sample(b):G7}");
-        Layout(new Vector3Int(1, 0, 0));
-        Check(Sample(new Vector3(.37f, .25f, .25f)) < .55f, "Passed through diagonal blocker");
-        Log($"across obstacle {Sample(new Vector3(.37f, .25f, .25f)):G7}");
+        Check(Mathf.Abs(Mathf.Sqrt(mixedVals[0]) + Mathf.Sqrt(mixedVals[2]) - 1f) < .002f, "RTXGI perceptual interpolation asymmetry");
+
+        // Passes 0,1,2 with +8cm vertical seam bias on a sculpted floor spanning Y in [-0.04, +0.05]:
+        // the entire floor & pebbles must land cleanly inside one single floor voxel layer (y=15).
         Layout();
-        Log($"same ray open {Sample(new Vector3(.37f, .25f, .25f)):G7}");
-        Layout(Vector3Int.zero);
-        mat.SetVector(T + "GridOriginSize", new Vector4(-15.9963f, -7.9963f, -15.9963f, .5f));
-        Fill(irr, new Color(.57f, .57f, .57f, 1));
-        Fill(dim, new Color(1, 1, 1, 1));
-        Graphics.CopyTexture(dim, 0, 0, 0, 0, W, H * 4 / 10, irr, 0, 0, 0, 0);
-        // Passes 0,1,2 on a real gently sloped, single-sided 50 cm surface.
-        Layout();
-        var slope = new Mesh();
-        toDestroy.Add(slope);
-        float g = .0037f;
-        Vector3 Plane(float u, float v)
+        mat.SetVector(T + "GridOriginSize", new Vector4(-16 + .0037f, -8 + .08f, -16 + .0037f, .5f));
+        var floorMesh = new Mesh();
+        toDestroy.Add(floorMesh);
+        Vector3 FloorPt(float u, float v)
         {
-            return new Vector3(g + u, g + .02f * (u - .08f), g + v);
+            return new Vector3(.0037f + u, -.04f + .09f * (u * 2f), .0037f + v);
         }
-        slope.vertices = new[] { Plane(0, 0), Plane(0, .5f), Plane(.5f, .5f), Plane(.5f, 0) };
-        slope.triangles = new[] { 0, 1, 2, 0, 2, 3 };
-        slope.RecalculateNormals();
+        floorMesh.vertices = new[] { FloorPt(0, 0), FloorPt(0, .5f), FloorPt(.5f, .5f), FloorPt(.5f, 0) };
+        floorMesh.triangles = new[] { 0, 1, 2, 0, 2, 3 };
+        floorMesh.RecalculateNormals();
         var transforms = Buf(1, 64);
         transforms.SetData(new[] { Matrix4x4.identity });
         mat.SetBuffer("TS_Zone_MasterTransformBuffer", transforms);
@@ -265,11 +271,10 @@ public class VoxelRegression
         vc.SetRenderTarget(rt);
         vc.SetRandomWriteTarget(1, occ, false);
         vc.SetRandomWriteTarget(2, alb, false);
-        vc.SetRandomWriteTarget(3, planes, false);
         for (int p = 0; p < 3; p++)
         {
             vc.SetViewport(new Rect(0, 0, 384, p == 2 ? 384 : 128));
-            vc.DrawMesh(slope, Matrix4x4.identity, mat, 0, p);
+            vc.DrawMesh(floorMesh, Matrix4x4.identity, mat, 0, p);
         }
         vc.ClearRandomWriteTargets();
         Graphics.ExecuteCommandBuffer(vc);
@@ -280,32 +285,9 @@ public class VoxelRegression
         {
             return (data[n >> 5] >> (n & 31)) & 1;
         }
-        Vector3 norm = slope.normals[0];
-        Tex("_CameraGBufferTexture2", new Color(.5f + .5f * norm.x, .5f + .5f * norm.y, .5f, 1));
-        Check(Occupied(flat) == 1 && Occupied(flat - X * Z) == 0 && ReadU(planes) != 0, "Expected a hollow cell with a geometric plane");
-        Log($"slope real voxel above={Occupied(flat)} below={Occupied(flat - X * Z)} normal={norm.x:F4},{norm.y:F4}");
-        var pL = Plane(.079f, .25f);
-        var pR = Plane(.081f, .25f);
-        float left = Sample(pL, 3, 1, .05714286f), right = Sample(pR, 3, 1, .05714286f);
-        Check(Mathf.Abs(left - right) < .002f && left < .2f && left > .1f, "Hollow tile regression");
-        Log($"slope real original bias {Sample(pL, 3, 1, .05f):G7} {Sample(pR, 3, 1, .05f):G7}");
-        Log($"slope real config bias {Sample(pL, 3, 1, .05714286f):G7} {Sample(pR, 3, 1, .05714286f):G7}");
-        Log($"slope reduced bias {Sample(pL, 3, 1, .05f, .40f):G7} {Sample(pR, 3, 1, .05f, .40f):G7}");
-        Layout();
-        Log($"slope control no occupancy {Sample(pL, 3, 1, .05f):G7} {Sample(pR, 3, 1, .05f):G7}");
-        Layout(Vector3Int.zero);
-        Tex("_CameraGBufferTexture2", new Color(.5f, 0, .5f, 1));
-        var near = new Vector3(.25f, .1037f, .25f);
-        var veryNear = new Vector3(.25f, .0137f, .25f);
-        Layout();
-        Log($"down open 10cm={Sample(near):G7} 1cm={Sample(veryNear):G7}");
-        // Horizontal floor face 2 mm below a different object.
-        planes.SetData(new uint[] { 0x80000000u | (1024u << 20) | (1023u << 10) | 512u }, 0, flat - X * Z, 1);
-        Layout(new Vector3Int(0, -1, 0));
-        Log($"down blocked 10cm={Sample(near):G7} 1cm={Sample(veryNear):G7}");
-        var tangent = new Vector3(.25f, .0057f, .25f);
-        Check(Sample(tangent) < .9995f && Sample(veryNear) < .9995f && Sample(near) < .9995f, "Contact leaked through floor");
-        Log($"down blocked 2mm={Sample(tangent):G7}");
+        Check(Occupied(flat - X * Z) == 1 && Occupied(flat) == 0, "Sculpted floor split across vertical voxel seam");
+        Log($"floor +8cm seam bias y15={Occupied(flat - X * Z)} y16={Occupied(flat)}");
+
         Layout(Vector3Int.zero);
         Tex("_CameraGBufferTexture2", new Color(.8f, .9f, .5f, 1));
         mat.SetVector(T + "GridOriginSize", grid);
@@ -325,7 +307,6 @@ public class VoxelRegression
         Bind("VoxelBits", occ);
         Bind("CoarseGrid", low);
         Bind("VoxelAlbedo", alb);
-        Bind("SurfacePlanes", planes);
         Bind("SurfaceLight", surfaceLight);
         Bind("RayResultsRW", rays);
         Bind("Lights", nl);
@@ -362,7 +343,7 @@ public class VoxelRegression
         voxel.SetBuffer(resolve, T + "VoxelAlbedoRW", alb);
         voxel.SetBuffer(resolve, T + "FeedbackCandidates", candidates);
         voxel.SetBuffer(resolve, T + "SurfaceLightRW", surfaceLight);
-        dd.SetVector(T + "BlendParams", new Vector4(1, .55f, .05f, 1));
+        dd.SetVector(T + "BlendParams", new Vector4(1, .22f, .16f, 1));
         mat.SetVector(T + "FeedbackParams", new Vector4(0, 0, 4, 4));
         uint previous = 0;
         foreach (bool flip in new[] { false, true })
@@ -416,18 +397,27 @@ public class VoxelRegression
         Check(Probe(-1).x > .5f && Probe(1).x == 0, "Pre-reflection emitter");
         Observe(room, new Color(.92f, .42f, .15f, 1), .1f, room);
         uint measured = ReadU(surfaceLight);
+        // Zero/glossy samples in the same frame must not erase bright cached radiance.
+        Tex(T + "SceneCopy", room);
+        Tex("_CameraGBufferTexture1", new Color(.04f, .04f, .04f, .95f));
+        Sample(mid, 4);
+        Check(ReadU(surfaceLight) == measured, "Zero/glossy feedback overwrote bright surface light");
         var warm = Probe(-1);
         var back = Probe(1);
         Log($"direct front=({warm.x:G4}, {warm.y:G4}, {warm.z:G4}) back={back.x:G4}");
         Check(warm.x > .5f && warm.y > .1f && warm.z < .1f && back.x == 0, "Directional diffuse feedback");
-        dd.SetVector(T + "BlendParams", new Vector4(0, .55f, .05f, 1));
+        // Unattributed/emissive cache must stay neutral 1.0 (zero TorchBounce cross-talk).
+        dd.SetVector(T + "EquatorColor", new Vector4(0, 0, 0, 3.0f));
+        Check(Mathf.Abs(Probe(-1).x - warm.x) < .001f, "TorchBounce cross-talked into unattributed surface light");
+        dd.SetVector(T + "EquatorColor", new Vector4(0, 0, 0, 1.5f));
+        dd.SetVector(T + "BlendParams", new Vector4(0, .22f, .16f, 1));
         Check(Probe(-1).x == 0, "Screen cache switch");
         dd.SetVector(T + "SunDirIntensity", new Vector4(1, 0, 0, 0));
         dd.SetVector(T + "SunColor", Vector4.one);
-        dd.SetVector(T + "BlendParams", new Vector4(1, .55f, .05f, 1));
+        dd.SetVector(T + "BlendParams", new Vector4(1, .22f, .16f, 1));
         Check(Probe(-1).x < .0001f, "Muted sun routed to lamp bounce");
         dd.SetVector(T + "SunColor", Vector4.zero);
-        dd.SetVector(T + "BlendParams", new Vector4(1, .55f, .05f, 1));
+        dd.SetVector(T + "BlendParams", new Vector4(1, .22f, .16f, 1));
         for (int i = 0; i < 10; ++i) voxel.Dispatch(resolve, V / 256, 1, 1);
         Check(Probe(-1).x == 0 && ReadU(surfaceLight) == 0, "Stale offscreen illumination");
 
@@ -476,8 +466,8 @@ public class VoxelRegression
             Check(angle < 0 ? result > 0 : result == 0, "Native spot direction");
         }
 
-        // A mature probe must forget a stale wall according to its own retention.
-        Age(10);
+        // Distance blend applies +0.35*voxelSize (+0.175m) midpoint offset, instant reset on fresh
+        // probes (age <= 2.0), and a >= 0.93 static hysteresis floor on mature probes (age > 4.5).
         var samples = new Vector4[64];
         for (int i = 0; i < samples.Length; i++) samples[i].w = 1;
         rays.SetData(samples);
@@ -486,7 +476,22 @@ public class VoxelRegression
         dd.SetBuffer(kd, T + "ProbeStatesRO", states);
         dd.SetBuffer(kd, T + "RayResultsRO", rays);
         dd.SetTexture(kd, T + "DistanceAtlasRW", dist);
-        foreach (float retention in new[] { 0f, .25f, .75f })
+        const float midDist = 1f + 0.35f * 0.5f;
+        const float midDistSq = midDist * midDist;
+        Age(1.5f);
+        Fill(dist, new Color(2, 4, 0));
+        ids.SetData(new[] { new Vector2(0f, .95f) });
+        dd.Dispatch(kd, 1, 1, 1);
+        {
+            var reqFresh = AsyncGPUReadback.Request(dist, 0, 7, 1, 7, 1, 0, 1, TextureFormat.RGBAFloat);
+            reqFresh.WaitForCompletion();
+            Check(!reqFresh.hasError, "Fresh distance atlas readback");
+            var actualFresh = reqFresh.GetData<Color>()[0];
+            Check(Mathf.Abs(actualFresh.r - midDist) < .015f &&
+                Mathf.Abs(actualFresh.g - midDistSq) < .02f, "Fresh distance midpoint got " + actualFresh);
+        }
+        Age(10);
+        foreach (float retention in new[] { 0f, .25f, .97f })
         {
             Fill(dist, new Color(2, 4, 0));
             ids.SetData(new[] { new Vector2(0f, retention) });
@@ -495,8 +500,11 @@ public class VoxelRegression
             request.WaitForCompletion();
             Check(!request.hasError, "Distance atlas readback");
             var actual = request.GetData<Color>()[0];
-            Check(Mathf.Abs(actual.r - (1 + retention)) < .01f &&
-                Mathf.Abs(actual.g - (1 + 3 * retention)) < .01f, "Distance history " + retention + " got " + actual);
+            float effH = Mathf.Max(retention, .93f);
+            float expR = Mathf.Lerp(midDist, 2f, effH);
+            float expG = Mathf.Lerp(midDistSq, 4f, effH);
+            Check(Mathf.Abs(actual.r - expR) < .015f &&
+                Mathf.Abs(actual.g - expG) < .02f, "Distance history " + retention + " got " + actual);
         }
 
         // Remove one occupied cell. Its coarse block must be traversable, but
@@ -508,7 +516,6 @@ public class VoxelRegression
         voxel.SetBuffer(clear, T + "VoxelBitsRW", occ);
         voxel.SetBuffer(clear, T + "CoarseGridRW", low);
         voxel.SetBuffer(clear, T + "VoxelAlbedoRW", alb);
-        voxel.SetBuffer(clear, T + "SurfacePlanesRW", planes);
         voxel.SetBuffer(clear, T + "FeedbackCandidates", candidates);
         voxel.SetBuffer(clear, T + "SurfaceLightRW", surfaceLight);
         voxel.SetInt(T + "ClearSurfaceCache", 1);
@@ -543,7 +550,7 @@ public class VoxelRegression
         // Index 31 is at the origin after the scroll. Slot 14 must remain untouched.
         ids.SetData(new[] { new BatchEntry { Index = 31, Retention = .95f } });
         dd.SetInts(T + "BatchParams", 0, 1, 48, 0);
-        dd.SetVector(T + "BlendParams", new Vector4(0, .55f, .05f, 1));
+        dd.SetVector(T + "BlendParams", new Vector4(0, .22f, .16f, 1));
         dd.SetVector(T + "SkyColor", Vector4.one);
         dd.SetVector(T + "EquatorColor", Vector4.one);
         dd.SetVector(T + "GroundColor", new Vector4(1, 1, 1, 0));
@@ -580,6 +587,28 @@ public class VoxelRegression
         Log($"first trace={first:G6}, zero retention={baseline:G6}");
         Check(first > .5f && first <= 1.001f && Mathf.Abs(first - baseline) < .001f, "First trace should ignore old history");
 
+        // Hollow 1-voxel cavity classification & relocation: a probe inside an empty voxel enclosed
+        // on all 6 cardinal sides must deactivate when relocation is disabled, and relocate out when enabled.
+        Layout(
+            new Vector3Int(1, 0, 0), new Vector3Int(-1, 0, 0),
+            new Vector3Int(0, 1, 0), new Vector3Int(0, -1, 0),
+            new Vector3Int(0, 0, 1), new Vector3Int(0, 0, -1));
+        dd.SetVector(T + "ProbeOrigin", new Vector4(.25f, .25f, .25f, 0));
+        dd.SetInts(T + "ScrollOffset", 0, 0, 0, 0);
+        ids.SetData(new[] { new BatchEntry { Index = 0, Retention = .95f } });
+        Age(.25f);
+        dd.SetVector(T + "BlendParams", new Vector4(0, .22f, .16f, 0));
+        dd.Dispatch(k, 1, 1, 1);
+        dd.Dispatch(blend, 1, 1, 1);
+        states.GetData(probes);
+        Check(probes[0].w < 0f, "Enclosed hollow-cavity probe stayed active");
+        Age(.25f);
+        dd.SetVector(T + "BlendParams", new Vector4(0, .22f, .16f, 1));
+        dd.Dispatch(relocate, 1, 1, 1);
+        states.GetData(probes);
+        Check(new Vector3(probes[0].x, probes[0].y, probes[0].z).magnitude > .1f, "Enclosed hollow-cavity probe did not relocate");
+        Log($"hollow cavity deactivate=ok relocateOffset=({probes[0].x:F2},{probes[0].y:F2},{probes[0].z:F2})");
+
         // Thin props cover the same 50 cm cells as the receiver without forming a
         // roof. Use the actual relocation, tracing, blending and final composite.
         const int count = 9 * 9 * 5;
@@ -604,7 +633,7 @@ public class VoxelRegression
         dd.SetVector(T + "GroundColor", new Vector4(.09f, .09f, .09f, .72f));
         dd.SetVector(T + "SunDirIntensity", new Vector4(.6f, .8f, 0, 1.25f));
         dd.SetVector(T + "SunColor", new Vector4(1, .62f, .3f, 1));
-        grid = new Vector4(-16 + .0037f, -8 + .0037f, -16 + .0037f, .5f);
+        grid = new Vector4(-16 + .0037f, -8 + .08f, -16 + .0037f, .5f);
         dd.SetVector(T + "GridOriginSize", grid);
         mat.SetVector(T + "GridOriginSize", grid);
         Tex("_CameraGBufferTexture2", new Color(.5f, 1f, .5f, 1));
@@ -620,7 +649,7 @@ public class VoxelRegression
             M.m33 = 1;
             mat.SetMatrix(T + "InvViewProj", M);
             mat.SetVector(T + "DebugParams", new Vector4(debug, 1, 1, 0));
-            mat.SetVector(T + "CompositeParams", new Vector4(1, .85f, .55f, .05f));
+            mat.SetVector(T + "CompositeParams", new Vector4(1, .85f, .22f, .16f));
             var cmd = new CommandBuffer();
             cmd.SetRenderTarget(ground);
             cmd.ClearRenderTarget(false, true, Color.black);
@@ -635,12 +664,21 @@ public class VoxelRegression
             return readback.GetData<Color>().ToArray();
         }
 
+        // Verify 5-tap depth-reconstructed N_geo ignores heavily tilted normal maps on flat geometry.
+        Tex("_CameraGBufferTexture2", new Color(.95f, .65f, .5f, 1));
+        var geoFromFlat = Area(0f, 5);
+        int badGeoNormals = 0;
+        for (int i = 0; i < geoFromFlat.Length; ++i)
+            if (geoFromFlat[i].g < .99f || Mathf.Abs(geoFromFlat[i].r - .5f) > .01f) badGeoNormals++;
+        Check(badGeoNormals == 0, $"N_geo leaked tilted normal map on {badGeoNormals} pixels");
+        Tex("_CameraGBufferTexture2", new Color(.5f, 1f, .5f, 1));
+
         void Warm(float step)
         {
             Age(.25f);
             Fill(irr, Color.black);
             Fill(dist, new Color(3 * step, 9 * step * step, 0));
-            var org = new Vector4(-16 * step, -3 * step, -16 * step, 0);
+            var org = new Vector4((-16 + 0.5f) * step, (-3 + 0.5f) * step, (-16 + 0.5f) * step, 0);
             var spacing = new Vector4(step, step, step, step * 2.598f);
             dd.SetVector(T + "ProbeOrigin", org);
             dd.SetVector(T + "ProbeSpacing", spacing);
@@ -676,27 +714,28 @@ public class VoxelRegression
         {
             Bed(mode);
             Warm(step);
-            float height = mode == 2 ? .035f : 0;
+            float height = mode == 2 ? .115f : 0f;
             var raw = Area(height, 1);
             var coverage = Area(height, 4);
-            var bias = Area(height, 5);
+            var geo = Area(height, 5);
             var final = Area(height, 0);
-            int black = 0, unsupported = 0, clipped = 0;
+            int black = 0, unsupported = 0, badGeo = 0;
             Color mean = Color.clear;
             float diff = 0;
             for (int i = 0; i < raw.Length; i++)
             {
                 if (raw[i].r < .02f) black++;
                 if (coverage[i].r < .1f) unsupported++;
-                if (bias[i].r > .8f) clipped++;
+                if (geo[i].g < .99f) badGeo++;
                 float expected = .3f - .1f * .85f * coverage[i].r + raw[i].r * .5f;
                 if (Mathf.Abs(final[i].r - expected) > .002f || !float.IsFinite(final[i].r))
                     throw new Exception($"Composite mismatch {i} {final[i].r} expected {expected}");
                 diff += Mathf.Abs(final[i].r - .3f);
                 mean += raw[i];
             }
-            Check(black < raw.Length / 1000 && unsupported < raw.Length / 1000, $"GI holes, step={step}, layout={mode}, black={black}, unsupported={unsupported}");
-            Log($"bed step={step} mode={mode} mean={mean / raw.Length} black={black} noSupport={unsupported} clipped={clipped} FinalDiff={diff / raw.Length:F4}");
+            Check(black < raw.Length / 1000 && unsupported < raw.Length / 1000 && badGeo == 0,
+                $"GI holes, step={step}, layout={mode}, black={black}, unsupported={unsupported}, badGeo={badGeo}");
+            Log($"bed step={step} mode={mode} mean={mean / raw.Length} black={black} noSupport={unsupported} badGeo={badGeo} FinalDiff={diff / raw.Length:F4}");
         }
 
         // An additional solid layer represents a real roof. The open sky
@@ -726,7 +765,7 @@ public class VoxelRegression
         for (int z = 23; z < 42; z++)
             panel[22 + X * (z + Z * y)] = measured;
         surfaceLight.SetData(panel);
-        dd.SetVector(T + "BlendParams", new Vector4(1, .55f, .05f, 1));
+        dd.SetVector(T + "BlendParams", new Vector4(1, .22f, .16f, 1));
         Warm(1f);
         var indirect = Area(0, 1);
         var composed = Area(0, 0);
@@ -742,7 +781,7 @@ public class VoxelRegression
         Check(avgLight.r > .01f && avgLight.r > avgLight.b * 4f, "Missing warm wall bounce");
         Check(avgFinal.r > avgFinal.b + .005f, "Lost color in Final");
         surfaceLight.SetData(zero);
-        dd.SetVector(T + "BlendParams", new Vector4(0, .55f, .05f, 1));
+        dd.SetVector(T + "BlendParams", new Vector4(0, .22f, .16f, 1));
         dd.SetInts(T + "BatchParams", 0, count, 48, 1);
         nl.SetData(new[] { new Vector4(-2f, 1f, 0, 6), new Vector4(5, 1, .2f, 1), point });
         Warm(1f);
@@ -770,7 +809,7 @@ public class VoxelRegression
         for (int z = 20; z <= 44; ++z)
             gold[24 + X * (z + Z * y)] = measured;
         surfaceLight.SetData(gold);
-        dd.SetVector(T + "BlendParams", new Vector4(1, .55f, .05f, 1));
+        dd.SetVector(T + "BlendParams", new Vector4(1, .22f, .16f, 1));
         Warm(1f);
         var withWall = Area(0, 0);
         Color nearGain = Color.clear, farGain = Color.clear;
@@ -785,7 +824,7 @@ public class VoxelRegression
         farGain /= 24 * 128;
         Log($"wall outdoors Final gain near={nearGain} far={farGain}");
         Check(nearGain.r > .01f && nearGain.r > nearGain.b * 3 && nearGain.r > farGain.r * 2, "Outdoor bounce too weak or non-local");
-        dd.SetVector(T + "BlendParams", new Vector4(0, .55f, .05f, 1));
+        dd.SetVector(T + "BlendParams", new Vector4(0, .22f, .16f, 1));
         dd.SetVector(T + "SunColor", new Vector4(1, .62f, .3f, 1));
         Warm(1f);
         var sunlit = Area(0, 0);
