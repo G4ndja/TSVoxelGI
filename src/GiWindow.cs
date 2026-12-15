@@ -20,6 +20,7 @@ namespace TSVoxelGIprototipe
         private readonly GiState _state;
         private readonly Action _onChanged;
         private readonly Action _onForceRebuild;
+        private readonly Action _onDumpDiagnostics;
         private readonly WindowInputBlocker _inputBlocker = new WindowInputBlocker();
         private readonly GUIContent _sliderMeasure = new GUIContent(string.Empty);
         private readonly float[] _sliderCachedVals = new float[SliderSlotCount];
@@ -27,6 +28,10 @@ namespace TSVoxelGIprototipe
 
         // Cached telemetry footer state (zero per-frame OnGUI string allocations)
         private string _cachedStats = string.Empty;
+        private string _cachedDumpBtnLabel = string.Empty;
+        private bool _lastDumpBtnRu;
+        private bool _lastDumpBtnRec;
+        private int _lastDumpBtnFrame = -1;
         private bool _statsInit;
         private bool _lastStatsRu;
         private GiStatusKind _lastStatsKind;
@@ -83,11 +88,12 @@ namespace TSVoxelGIprototipe
             }
         }
 
-        public GiWindow(GiState state, Action onChanged, Action onForceRebuild)
+        public GiWindow(GiState state, Action onChanged, Action onForceRebuild, Action onDumpDiagnostics)
         {
             _state = state;
             _onChanged = onChanged;
             _onForceRebuild = onForceRebuild;
+            _onDumpDiagnostics = onDumpDiagnostics;
             for (int i = 0; i < SliderSlotCount; ++i)
             {
                 _sliderCachedVals[i] = float.NaN;
@@ -240,6 +246,12 @@ namespace TSVoxelGIprototipe
                 changed = true;
             }
             GUILayout.EndHorizontal();
+
+            GUILayout.Space(4f);
+            bool dumpBusy = _state.DiagRecording;
+            string dumpLabel = GetDumpButtonLabel(ru, dumpBusy, _state.DiagTraceFrame, _state.DiagTraceTotal);
+            if (GUILayout.Button(dumpLabel, dumpBusy ? _btnAccentStyle : _btnStyle, GUILayout.Height(24f)) && !dumpBusy)
+                _onDumpDiagnostics?.Invoke();
             GUILayout.EndVertical();
 
             GUILayout.Space(6f);
@@ -320,6 +332,8 @@ namespace TSVoxelGIprototipe
 
             // Telemetry footer (cached, zero steady-state GC allocations)
             GUILayout.Space(5f);
+            if (!string.IsNullOrEmpty(_state.DiagStatusMessage) && Time.unscaledTime <= _state.DiagStatusUntil)
+                GUILayout.Label(_state.DiagStatusMessage, _headerStyle);
             GUILayout.Label(GetFormattedStats(ru), _mutedStyle);
             GUILayout.Label(ru ? "ПКМ по ползунку — сброс | Esc — закрыть" : "RMB on slider = reset | Esc = close", _mutedStyle);
 
@@ -334,6 +348,29 @@ namespace TSVoxelGIprototipe
             bool active = _state.DebugView == mode;
             if (GUILayout.Button(label, active ? _btnAccentStyle : _btnStyle, GUILayout.Height(22f)))
                 _state.DebugView = mode;
+        }
+
+        private string GetDumpButtonLabel(bool ru, bool recording, int frame, int total)
+        {
+            if (_lastDumpBtnRu == ru && _lastDumpBtnRec == recording && _lastDumpBtnFrame == frame && !string.IsNullOrEmpty(_cachedDumpBtnLabel))
+                return _cachedDumpBtnLabel;
+
+            _lastDumpBtnRu = ru;
+            _lastDumpBtnRec = recording;
+            _lastDumpBtnFrame = frame;
+            if (recording)
+            {
+                _cachedDumpBtnLabel = ru
+                    ? $"Запись трассы... ({frame}/{total})"
+                    : $"Recording trace... ({frame}/{total})";
+            }
+            else
+            {
+                _cachedDumpBtnLabel = ru
+                    ? "Дамп диагностики (Ctrl+Shift+F9)"
+                    : "Dump Diagnostics (Ctrl+Shift+F9)";
+            }
+            return _cachedDumpBtnLabel;
         }
 
         private string GetFormattedStats(bool ru)

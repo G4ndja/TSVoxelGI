@@ -4,7 +4,7 @@
     <LangVersion>9.0</LangVersion>
     <AssemblyName>TSVoxelGIprototipe</AssemblyName>
     <RootNamespace>TSVoxelGIprototipe</RootNamespace>
-    <Version>0.5.0</Version>
+    <Version>0.5.1</Version>
     <DebugType>portable</DebugType>
     <Optimize>true</Optimize>
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
@@ -17,7 +17,7 @@
     <Compile Include="src/**/*.cs" />
     <Reference Include="BepInEx" HintPath="$(GaleProfileDir)/BepInEx/core/BepInEx.dll" Private="false" />
     <Reference Include="0Harmony" HintPath="$(GaleProfileDir)/BepInEx/core/0Harmony.dll" Private="false" />
-    <GameReference Include="Bouncyrock.TaleSpire.Runtime;Bouncyrock.TaleSpire.AssetManagement;Bouncyrock.TaleSpire.DataModel.Runtime;Bouncyrock.TaleSpire.CommonTypes;Bouncyrock.TaleSpire.Homeless.Runtime;Bouncyrock.TaleSpire.BounceTools.Runtime;Bouncyrock.BouncePackage.Runtime;Bouncyrock.BouncePackage.TaleSpire.Runtime;Bouncyrock.TaleSpire.3rdParty.Runtime;BounceCore;Unity.Collections;Unity.Mathematics;UnityEngine;UnityEngine.CoreModule;UnityEngine.AssetBundleModule;UnityEngine.IMGUIModule;UnityEngine.InputLegacyModule;UnityEngine.TextRenderingModule;UnityEngine.UI;UnityEngine.UIModule;Unity.TextMeshPro" />
+    <GameReference Include="Bouncyrock.TaleSpire.Runtime;Bouncyrock.TaleSpire.AssetManagement;Bouncyrock.TaleSpire.DataModel.Runtime;Bouncyrock.TaleSpire.CommonTypes;Bouncyrock.TaleSpire.Homeless.Runtime;Bouncyrock.TaleSpire.BounceTools.Runtime;Bouncyrock.BouncePackage.Runtime;Bouncyrock.BouncePackage.TaleSpire.Runtime;Bouncyrock.TaleSpire.3rdParty.Runtime;BounceCore;Unity.Collections;Unity.Mathematics;UnityEngine;UnityEngine.CoreModule;UnityEngine.AssetBundleModule;UnityEngine.ImageConversionModule;UnityEngine.IMGUIModule;UnityEngine.InputLegacyModule;UnityEngine.TextRenderingModule;UnityEngine.UI;UnityEngine.UIModule;Unity.TextMeshPro" />
     <Reference Include="@(GameReference)" HintPath="$(TaleSpireManagedDir)/%(Identity).dll" Private="false" />
     <EmbeddedResource Include="shader/tsvoxelgi.bundle" LogicalName="TSVoxelGIprototipe.Shader" />
   </ItemGroup>

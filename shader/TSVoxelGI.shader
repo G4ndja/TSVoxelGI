@@ -740,6 +740,85 @@ Shader "Hidden/TSVoxelGI/Pipeline"
             }
             ENDCG
         }
+
+        // =====================================================================
+        // Pass 7: On-Demand GPU Frame Diagnostics Capture (zero cost when idle)
+        // _TSVGI_DiagChannel:
+        //   0 = GBuffer0 (albedo.rgb, postAO)
+        //   1 = GBuffer1 (specular.rgb, smoothness)
+        //   2 = GBuffer2 (shadingNormal01.rgb, flags)
+        //   3 = GBufferAmbientCopy (beforeReflAmbient.rgb, preAO)
+        //   4 = SceneCopy (sceneBeforeGI.rgb, a)
+        //   5 = WorldPos + RawDepth (worldPos.xyz, rawDepth)
+        // =====================================================================
+        Pass
+        {
+            Name "DIAG_CAPTURE"
+            Cull Off ZWrite Off ZTest Always Blend Off
+            CGPROGRAM
+            #pragma target 5.0
+            #pragma vertex DiagVert
+            #pragma fragment DiagFrag
+            #include "UnityCG.cginc"
+
+            UNITY_DECLARE_DEPTH_TEXTURE(_CameraDepthTexture);
+            sampler2D _CameraGBufferTexture0;
+            sampler2D _CameraGBufferTexture1;
+            sampler2D _CameraGBufferTexture2;
+            sampler2D _TSVGI_GBufferAmbientCopy;
+            sampler2D _TSVGI_SceneCopy;
+            float4x4 _TSVGI_InvViewProj;
+            float _TSVGI_DiagChannel;
+
+            struct DiagVarying
+            {
+                float4 pos : SV_POSITION;
+                float2 uv  : TEXCOORD0;
+                float2 ndc : TEXCOORD1;
+            };
+
+            DiagVarying DiagVert(uint id : SV_VertexID)
+            {
+                const float2 corners[6] = {
+                    float2(0, 0), float2(0, 1), float2(1, 0),
+                    float2(1, 0), float2(0, 1), float2(1, 1)
+                };
+                float2 uv = corners[id];
+                float2 ndc = uv * 2.0 - 1.0;
+
+                DiagVarying o;
+                o.pos = float4(ndc.x, ndc.y * _ProjectionParams.x, 0.0, 1.0);
+                o.uv = uv;
+                o.ndc = ndc;
+                return o;
+            }
+
+            float4 DiagFrag(DiagVarying i) : SV_Target
+            {
+                int ch = (int)round(_TSVGI_DiagChannel);
+                if (ch == 0) return tex2D(_CameraGBufferTexture0, i.uv);
+                if (ch == 1) return tex2D(_CameraGBufferTexture1, i.uv);
+                if (ch == 2) return tex2D(_CameraGBufferTexture2, i.uv);
+                if (ch == 3) return tex2D(_TSVGI_GBufferAmbientCopy, i.uv);
+                if (ch == 4) return tex2D(_TSVGI_SceneCopy, i.uv);
+
+                float rawDepth = SAMPLE_DEPTH_TEXTURE(_CameraDepthTexture, i.uv);
+                #if defined(UNITY_REVERSED_Z)
+                    if (rawDepth <= 1e-6) return float4(0.0, 0.0, 0.0, rawDepth);
+                #else
+                    if (rawDepth >= 0.999999) return float4(0.0, 0.0, 0.0, rawDepth);
+                #endif
+
+                float z = rawDepth;
+                #if !defined(UNITY_REVERSED_Z)
+                    z = lerp(UNITY_NEAR_CLIP_VALUE, 1.0, z);
+                #endif
+                float4 worldH = mul(_TSVGI_InvViewProj, float4(i.ndc, z, 1.0));
+                float3 wp = worldH.xyz * rcp(worldH.w);
+                return float4(wp, rawDepth);
+            }
+            ENDCG
+        }
     }
     Fallback Off
 }

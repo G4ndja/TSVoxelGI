@@ -97,6 +97,7 @@ namespace TSVoxelGIprototipe
         private static readonly int IdDebugParams = Shader.PropertyToID("_TSVGI_DebugParams");
 
         private readonly ManualLogSource _log;
+        private readonly FrameDiagnosticsDumper _diagnostics;
         private readonly CommandBuffer _preLightCmd = new CommandBuffer { name = "TSVoxelGI GBuffer Ambient Capture" };
         private readonly CommandBuffer _compositeCmd = new CommandBuffer { name = "TSVoxelGI Deferred Composite" };
         private SceneLightCollector _lights;
@@ -196,12 +197,17 @@ namespace TSVoxelGIprototipe
         public DdgiRenderer(ManualLogSource log, GiState state)
         {
             _log = log;
+            _diagnostics = new FrameDiagnosticsDumper(log);
             _activeSpacing = Mathf.Clamp(state.ProbeSpacing, 1f, 2f);
             _activeRadius = GiState.SnapRadius(state.GiRadius, _activeSpacing);
             _lastFeedback = state.GBufferAlbedoFeedback;
             _lastRelocation = state.ProbeRelocation;
             TryInitializeGpu();
-            if (_ready) Camera.onPreRender += OnCameraPreRender;
+            if (_ready)
+            {
+                Camera.onPreRender += OnCameraPreRender;
+                Camera.onPostRender += OnCameraPostRender;
+            }
             else Dispose();
         }
 
@@ -232,7 +238,7 @@ namespace TSVoxelGIprototipe
                 var voxelCs = _bundle.LoadAsset<ComputeShader>("Assets/TSVoxelGIVoxel.compute");
                 var ddgiCs = _bundle.LoadAsset<ComputeShader>("Assets/TSVoxelGIDDGI.compute");
 
-                if (shader == null || !shader.isSupported || shader.passCount < 7)
+                if (shader == null || !shader.isSupported || shader.passCount < 8)
                     throw new InvalidDataException("TSVoxelGI.shader is missing or unsupported on this GPU.");
                 if (voxelCs == null || ddgiCs == null)
                     throw new InvalidDataException("Compute shaders missing in bundle.");
@@ -454,10 +460,24 @@ namespace TSVoxelGIprototipe
 
         public void ForceRebuild()
         {
+            _diagnostics?.OnGridResetOrDisposed(_activeState);
             _voxelizer?.ForceRevoxelize();
             _lights?.NotifySceneChanged();
             _needsFullProbeReset = true;
             ClearPriorityQueue();
+        }
+
+        public bool RequestDiagnosticsDump(bool useCursor, Vector2 cursorScreenPos, GiState state)
+        {
+            if (_disposed || !_ready || _diagnostics == null || _voxelizer == null || !_voxelizer.HasValidVoxels)
+                return false;
+
+            if (_diagnostics.RequestDump(useCursor, cursorScreenPos, state))
+            {
+                _cmdDirty = true;
+                return true;
+            }
+            return false;
         }
 
         public void UpdateFrame(GiState state, Camera boardCam, BoardPresentation boardPres, Guid boardId)
@@ -890,12 +910,16 @@ namespace TSVoxelGIprototipe
 
             double now = Time.unscaledTimeAsDouble;
             float tau = GiMath.HistoryTimeConstant(stability);
+            bool notifyDiag = _diagnostics != null && _diagnostics.IsRecordingTrace;
             for (int i = 0; i < filled; ++i)
             {
                 uint idx = _activeProbeBatch[i].Index;
                 double last = _lastTraceTime[idx];
                 _lastTraceTime[idx] = now;
-                _activeProbeBatch[i].Retention = GiMath.Retention(last, now, tau);
+                float ret = GiMath.Retention(last, now, tau);
+                _activeProbeBatch[i].Retention = ret;
+                if (notifyDiag)
+                    _diagnostics.NotifyBatchTraced(idx, ret);
             }
             if (filled > 0)
                 _activeProbeIndicesBuffer.SetData(_activeProbeBatch, 0, 0, filled);
@@ -965,6 +989,7 @@ namespace TSVoxelGIprototipe
 
             if (_needsFullProbeReset)
             {
+                _diagnostics?.OnGridResetOrDisposed(_activeState);
                 DispatchClearProbes(Vector3Int.zero, Vector3Int.zero, fullReset: true);
                 ClearPriorityQueue();
                 SeedFullResetPriorityOrder();
@@ -977,6 +1002,39 @@ namespace TSVoxelGIprototipe
 
             DispatchDdgiStep(_activeState);
             UpdateCompositeUniformsAndCommandBuffer(cam, _activeState);
+        }
+
+        private void OnCameraPostRender(Camera cam)
+        {
+            if (_disposed || !_ready || cam == null || cam != _attachedCam || _activeState == null || !_activeState.Enabled)
+                return;
+            if (_diagnostics == null || (!_diagnostics.IsArmedFrame0 && !_diagnostics.IsRecordingTrace))
+                return;
+            if (_voxelizer == null || !_voxelizer.HasValidVoxels || _irrAtlas == null || _distAtlas == null || _probeStates == null)
+                return;
+
+            var ctx = new FrameDiagnosticsDumper.SnapshotContext
+            {
+                Camera = cam,
+                GiState = _activeState,
+                Voxelizer = _voxelizer,
+                Lights = _lights,
+                IrrAtlas = _irrAtlas,
+                DistAtlas = _distAtlas,
+                ProbeStates = _probeStates,
+                LastFocus = _lastFocus,
+                ProbeOrigin = _probeOrigin,
+                ProbeDim = new Vector3Int(_probeX, _probeY, _probeZ),
+                ScrollOffset = _scrollOffset,
+                ProbesPerRow = _probesPerRow,
+                ProbeRows = _probeRows,
+                Spacing = _activeSpacing,
+                HasExactAmbient = _cmdLastHdr,
+                HasLightBaseline = _preDirectRt != null && _preDirectRt.IsCreated()
+            };
+
+            if (_diagnostics.OnCameraPostRender(in ctx))
+                _cmdDirty = true;
         }
 
         private void SetComputeGridUniforms()
@@ -1150,7 +1208,8 @@ namespace TSVoxelGIprototipe
             if (feedback)
                 _voxelizer.UpdateFeedbackUniforms(w, h);
 
-            if (!_cmdDirty && !ambientRtChanged &&
+            bool diagPending = _diagnostics != null && _diagnostics.IsPendingFrame0;
+            if (!_cmdDirty && !ambientRtChanged && !diagPending &&
                 w == _cmdLastW && h == _cmdLastH && fmt == _cmdLastFmt &&
                 feedback == _cmdLastFeedback && hasExactAmbient == _cmdLastHdr)
                 return;
@@ -1186,6 +1245,8 @@ namespace TSVoxelGIprototipe
 
             _compositeCmd.SetRenderTarget(BuiltinRenderTextureType.CameraTarget);
             _compositeCmd.DrawProcedural(Matrix4x4.identity, _material, PassComposite, MeshTopology.Triangles, 6, 1);
+            if (diagPending)
+                _diagnostics.RecordFrame0IntoCommandBuffer(_compositeCmd, _material, w, h, hasExactAmbient, capture);
             _compositeCmd.ReleaseTemporaryRT(IdSceneCopy);
 
             _cmdLastW = w;
@@ -1352,6 +1413,9 @@ namespace TSVoxelGIprototipe
             _ready = false;
 
             Camera.onPreRender -= OnCameraPreRender;
+            Camera.onPostRender -= OnCameraPostRender;
+            _diagnostics?.OnGridResetOrDisposed(_activeState);
+            _diagnostics?.Dispose();
             DetachCamera();
             _preLightCmd.Release();
             _beforeLighting.Release();

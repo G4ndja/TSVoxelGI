@@ -63,6 +63,13 @@ namespace TSVoxelGIprototipe
         public GiStatusKind StatusKind = GiStatusKind.Idle;
         public string StatusNote = "Idle";
 
+        // On-demand GPU Frame Diagnostics Dump state
+        public bool DiagRecording;
+        public int DiagTraceFrame;
+        public int DiagTraceTotal = FrameDiagnosticsDumper.TraceFrameTarget;
+        public string DiagStatusMessage = string.Empty;
+        public float DiagStatusUntil;
+
         public void ResetDefaults()
         {
             GiIntensity = 1.0f;

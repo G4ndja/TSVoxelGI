@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.5.1
+
+### English
+- **One-Click GPU Frame Diagnostics Dump (`Dump Diagnostics` button / `Ctrl+Shift+F9`)**: Added an on-demand diagnostics exporter (zero overhead when idle) that saves full HDR-tonemapped PNG captures (`SceneBeforeGI`, `Final`, `GIOnly`, `GBuffer0 Albedo`, `Pre-AO vs Post-AO vs SSAO`, `Specular & Smoothness`, `ShadingNormal`, `GeoNormal`, `AmbientBeforeRefl`, `Confidence`, `Voxels`), horizontal & vertical voxel cross-sections with probe & SurfaceLight overlays, a `3×3×3` local probe irradiance/distance atlas sheet, exact float32 `telemetry.json` (camera, sun, ambient, lights, pixel probes at cursor/center/3×3 grid, and 27 local probes), plus a lightweight 60-frame `flicker_trace.json` tracking the 8 probes surrounding the target point. Saves persistently under `BepInEx/config/TSVoxelGIprototipe_Dumps/<timestamp>/` and copies the folder path to the clipboard.
+
+### Русский
+- **Дамп диагностики GPU-кадра в один клик (кнопка «Дамп диагностики» / `Ctrl+Shift+F9`)**: Добавлен инструмент диагностики по запросу (нулевая нагрузка в обычном режиме), который сохраняет PNG-снимки всех буферов (`SceneBeforeGI`, `Final`, `GIOnly`, `GBuffer0 Albedo`, `Pre-AO / Post-AO / SSAO`, `Specular & Smoothness`, `ShadingNormal`, `GeoNormal`, `AmbientBeforeRefl`, `Confidence`, `Voxels`), горизонтальные и вертикальные срезы вокселей с наложением проб и `SurfaceLight`, контакт-лист локальных проб `3×3×3` (irradiance + distance), точный `telemetry.json` во float32 (камера, солнце, ambient, источники света, замеры пикселей под курсором / в центре / по сетке 3×3 и 27 ближайших проб), а также 60-кадровую трассу мерцания `flicker_trace.json` для 8 проб вокруг целевой точки. Дампы сохраняются в `BepInEx/config/TSVoxelGIprototipe_Dumps/<timestamp>/`, а путь к папке автоматически копируется в буфер обмена.
+
 ## v0.5.0
 
 ### English

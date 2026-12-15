@@ -12,7 +12,7 @@ public static class BuildVoxelGiShader
         const string ddgiComputePath = "Assets/TSVoxelGIDDGI.compute";
 
         var shader = AssetDatabase.LoadAssetAtPath<Shader>(shaderPath);
-        if (shader == null || ShaderUtil.ShaderHasError(shader) || shader.passCount < 7)
+        if (shader == null || ShaderUtil.ShaderHasError(shader) || shader.passCount < 8)
             throw new InvalidOperationException("TSVoxelGI.shader could not be compiled.");
 
         var voxelCompute = AssetDatabase.LoadAssetAtPath<ComputeShader>(voxelComputePath);

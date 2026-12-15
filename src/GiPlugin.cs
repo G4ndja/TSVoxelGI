@@ -19,7 +19,7 @@ namespace TSVoxelGIprototipe
     {
         public const string PluginGuid = "com.g4ndja.tsvoxelgiprototipe";
         public const string PluginName = "TSVoxelGIprototipe";
-        public const string PluginVersion = "0.5.0";
+        public const string PluginVersion = "0.5.1";
 
         private const float ConfigSaveDebounceSeconds = 0.4f;
         private static readonly Func<bool> IsNativeInputFieldActive = ResolveInputFieldActiveGetter();
@@ -76,7 +76,7 @@ namespace TSVoxelGIprototipe
             ApplyConfigToState();
             Config.SettingChanged += OnConfigSettingChanged;
 
-            _window = new GiWindow(_state, SaveStateToConfig, () => _renderer?.ForceRebuild());
+            _window = new GiWindow(_state, SaveStateToConfig, () => _renderer?.ForceRebuild(), () => TriggerDiagnosticsDump(useCursor: false));
             _dockButton = new DockButtonHost(ToggleWindow, () => _state != null && _state.Russian, Logger);
 
             useGUILayout = false;
@@ -284,8 +284,31 @@ namespace TSVoxelGIprototipe
             _state.StatusKind = GiStatusKind.ShaderInitFailed;
         }
 
+        private void TriggerDiagnosticsDump(bool useCursor)
+        {
+            if (_state == null) return;
+            if (_renderer == null || !_renderer.IsReady || !_state.Enabled || !_state.VoxelizerReady)
+            {
+                _state.DiagStatusMessage = _state.Russian
+                    ? "Включите GI на загруженной доске для дампа"
+                    : "Enable GI on a loaded board to dump diagnostics";
+                _state.DiagStatusUntil = Time.unscaledTime + 5f;
+                return;
+            }
+            _renderer.RequestDiagnosticsDump(useCursor, Input.mousePosition, _state);
+        }
+
         private void HandleHotkey()
         {
+            if (Input.GetKeyDown(KeyCode.F9) &&
+                (Input.GetKey(KeyCode.LeftControl) || Input.GetKey(KeyCode.RightControl)) &&
+                (Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift)) &&
+                !IsTypingInUi())
+            {
+                TriggerDiagnosticsDump(useCursor: true);
+                return;
+            }
+
             if (_window == null || _toggleKey == null || _toggleKey.Value == KeyCode.None)
                 return;
 

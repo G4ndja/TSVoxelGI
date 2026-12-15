@@ -113,6 +113,33 @@ namespace TSVoxelGIprototipe
         public Vector3 SunDirectionToSun { get; private set; } = Vector3.up;
         public Color SunLinearColor { get; private set; } = Color.black;
         public bool SunActive { get; private set; }
+        public float RawSunIntensity { get; private set; }
+        public Color RawSunColor { get; private set; } = Color.black;
+        public Vector3 RawSunEuler { get; private set; }
+        public string RawSunSource { get; private set; } = "None";
+
+        internal struct DiagLightEntry
+        {
+            public Vector4 PositionRange;
+            public Vector4 ColorIntensity;
+            public Vector4 DirectionCone;
+            public string Kind;
+        }
+
+        internal void ExportActiveLights(List<DiagLightEntry> dst)
+        {
+            dst.Clear();
+            for (int i = 0; i < ActiveLightCount; ++i)
+            {
+                dst.Add(new DiagLightEntry
+                {
+                    PositionRange = _lights[i].PositionRange,
+                    ColorIntensity = _lights[i].ColorIntensity,
+                    DirectionCone = _lights[i].DirectionCone,
+                    Kind = _lightKinds[i].ToString()
+                });
+            }
+        }
 
         public Color AmbientSkyLinear { get; private set; } = new Color(0.25f, 0.28f, 0.34f);
         public Color AmbientEquatorLinear { get; private set; } = new Color(0.20f, 0.22f, 0.25f);
@@ -180,8 +207,13 @@ namespace TSVoxelGIprototipe
             SunActive = false;
             SunLinearColor = Color.black;
             SunDirectionToSun = Vector3.up;
+            RawSunIntensity = 0f;
+            RawSunColor = Color.black;
+            RawSunEuler = Vector3.zero;
+            RawSunSource = "None";
 
             Light sun = null;
+            string source = "None";
             if (AtmosphereManager.HasInstance)
             {
                 var mgr = AtmosphereManager.Instance;
@@ -193,10 +225,22 @@ namespace TSVoxelGIprototipe
                     sun = GetSunLightFast != null
                         ? GetSunLightFast(applier)
                         : (SunLightField?.GetValue(applier) as Light);
+                    if (sun != null) source = "AtmosphereApplier";
                 }
             }
             if (sun == null)
+            {
                 sun = RenderSettings.sun;
+                if (sun != null) source = "RenderSettings.sun";
+            }
+
+            if (sun != null)
+            {
+                RawSunSource = source;
+                RawSunIntensity = sun.intensity;
+                RawSunColor = sun.color;
+                RawSunEuler = sun.transform.eulerAngles;
+            }
 
             if (sun != null && sun.enabled && sun.gameObject.activeInHierarchy && sun.intensity > 0.001f)
             {

@@ -149,7 +149,7 @@ public class VoxelRegression
         mat = new Material(bundle.LoadAsset<Shader>("Assets/TSVoxelGI.shader"));
         toDestroy.Add(mat);
         dd = bundle.LoadAsset<ComputeShader>("Assets/TSVoxelGIDDGI.compute");
-        Check(mat.passCount == 7 && mat.shader.isSupported, "Unsupported composite shader");
+        Check(mat.passCount == 8 && mat.shader.isSupported, "Unsupported composite shader");
         occ = Buf(bits.Length);
         low = Buf(coarse.Length);
         states = Buf(P, 16);
@@ -837,6 +837,136 @@ public class VoxelRegression
         Check(sunGain.r > .005f && sunGain.r > sunGain.b * 2, "Missing analytical sunlight bounce");
 
         CameraBaseline();
+        DiagnosticsCaptureChecks();
+    }
+
+    void DiagnosticsCaptureChecks()
+    {
+        Check(mat.shader.passCount >= 8, "Expected >= 8 shader passes including DIAG_CAPTURE");
+
+        // 1. Verify Pass 7 DIAG_CAPTURE channels 0..5 & MaterialPropertyBlock override on Pass 3
+        var gb0 = RT(16, 16); Fill(gb0, new Color(.2f, .4f, .6f, .8f));
+        var gb1 = RT(16, 16); Fill(gb1, new Color(.1f, .2f, .3f, .5f));
+        var gb2 = RT(16, 16); Fill(gb2, new Color(.5f, 1.0f, .5f, 1f));
+        var amb = RT(16, 16); Fill(amb, new Color(.15f, .25f, .35f, .9f));
+        var scn = RT(16, 16); Fill(scn, new Color(2.5f, 1.25f, .5f, 1f));
+        var dep = RT(16, 16); Fill(dep, new Color(.5f, 0, 0, 1));
+        var outRt = RT(16, 16);
+
+        var diagMat = new Material(mat.shader);
+        toDestroy.Add(diagMat);
+        diagMat.SetTexture("_CameraGBufferTexture0", gb0);
+        diagMat.SetTexture("_CameraGBufferTexture1", gb1);
+        diagMat.SetTexture("_CameraGBufferTexture2", gb2);
+        diagMat.SetTexture(T + "GBufferAmbientCopy", amb);
+        diagMat.SetTexture(T + "SceneCopy", scn);
+        diagMat.SetTexture("_CameraDepthTexture", dep);
+        var invVP = Matrix4x4.zero;
+        invVP.SetColumn(3, new Vector4(12.5f, 3.25f, -7.5f, 1f));
+        diagMat.SetMatrix(T + "InvViewProj", invVP);
+        diagMat.SetVector(T + "DebugParams", new Vector4(3f, 1f, 1f, 0f)); // Set material to Before=3
+
+        Color RunDiag(int pass, string prop, Vector4 val, bool isFloat = false)
+        {
+            var mpb = new MaterialPropertyBlock();
+            if (isFloat) mpb.SetFloat(prop, val.x);
+            else mpb.SetVector(prop, val);
+            var cmd = new CommandBuffer();
+            cmd.SetRenderTarget(outRt);
+            cmd.ClearRenderTarget(false, true, Color.black);
+            cmd.SetGlobalVector("_ProjectionParams", new Vector4(1, .1f, 100, .01f));
+            cmd.SetGlobalVector("_WorldSpaceCameraPos", new Vector4(12.5f, 10f, -7.5f, 1f));
+            cmd.DrawProcedural(Matrix4x4.identity, diagMat, pass, MeshTopology.Triangles, 6, 1, mpb);
+            Graphics.ExecuteCommandBuffer(cmd);
+            cmd.Release();
+            var req = AsyncGPUReadback.Request(outRt, 0, TextureFormat.RGBAFloat);
+            req.WaitForCompletion();
+            Check(!req.hasError, "Diag readback failed");
+            return req.GetData<Color>()[8 * 16 + 8];
+        }
+
+        Color c0 = RunDiag(7, T + "DiagChannel", new Vector4(0, 0, 0, 0), true);
+        Color c1 = RunDiag(7, T + "DiagChannel", new Vector4(1, 0, 0, 0), true);
+        Color c2 = RunDiag(7, T + "DiagChannel", new Vector4(2, 0, 0, 0), true);
+        Color c3 = RunDiag(7, T + "DiagChannel", new Vector4(3, 0, 0, 0), true);
+        Color c4 = RunDiag(7, T + "DiagChannel", new Vector4(4, 0, 0, 0), true);
+        Color c5 = RunDiag(7, T + "DiagChannel", new Vector4(5, 0, 0, 0), true);
+        Color cGeo = RunDiag(3, T + "DebugParams", new Vector4(5f, 1f, 1f, 0f), false);
+
+        Log($"diag ch0={c0} ch4={c4} ch5={c5} mpbGeo={cGeo}");
+        Check(Mathf.Abs(c0.r - .2f) < .01f && Mathf.Abs(c0.a - .8f) < .01f, "DIAG_CAPTURE ch0 mismatch");
+        Check(Mathf.Abs(c1.r - .1f) < .01f && Mathf.Abs(c1.a - .5f) < .01f, "DIAG_CAPTURE ch1 mismatch");
+        Check(Mathf.Abs(c2.g - 1.0f) < .01f, "DIAG_CAPTURE ch2 mismatch");
+        Check(Mathf.Abs(c3.b - .35f) < .01f && Mathf.Abs(c3.a - .9f) < .01f, "DIAG_CAPTURE ch3 mismatch");
+        Check(Mathf.Abs(c4.r - 2.5f) < .01f && Mathf.Abs(c4.g - 1.25f) < .01f, "DIAG_CAPTURE ch4 HDR mismatch");
+        Check(Mathf.Abs(c5.r - 12.5f) < .01f && Mathf.Abs(c5.g - 3.25f) < .01f && Mathf.Abs(c5.b + 7.5f) < .01f && Mathf.Abs(c5.a - .5f) < .01f, "DIAG_CAPTURE ch5 WorldDepth mismatch");
+        // MPB must override material's Before=3 to GeoNormal=5 (+Y -> (0.5, 1.0, 0.5)) instead of SceneCopy (2.5, 1.25, 0.5)
+        Check(Mathf.Abs(cGeo.r - .5f) < .02f && Mathf.Abs(cGeo.g - 1.0f) < .02f && Mathf.Abs(cGeo.b - .5f) < .02f, "MPB DebugParams override on Pass 3 failed");
+
+        // 2. Verify D3D11 atlas tile orientation for Blit+ReadPixels and CopyTexture+Blit+ReadPixels
+        // Clear whole irr atlas to black, then use CSClearProbes to write distinct sky/equator to a known probe at ty=2, tx=1 (probeIdx = 2 * 128 + 1 = 257)
+        Fill(irr, Color.black);
+        var atlasFloat = RT(irr.width, irr.height, RenderTextureFormat.ARGBFloat);
+        var copyRt = RT(64, 8, irr.format);
+        var copyFloat = RT(64, 8, RenderTextureFormat.ARGBFloat);
+        var prevActive = RenderTexture.active;
+        var texFull = new Texture2D(irr.width, irr.height, TextureFormat.RGBAFloat, false, true);
+        var texTile = new Texture2D(64, 8, TextureFormat.RGBAFloat, false, true);
+        toDestroy.Add(texFull);
+        toDestroy.Add(texTile);
+        try
+        {
+            // Fill only top-row ty=0 vs bottom-row via CSClearProbes on full atlas (writes pow(0.6, 0.2) ~= 0.903 to all active probes)
+            // First test CopyTexture + Blit orientation with a clear sentinel at tile (tx=1, ty=2) via SetRenderTarget + GL.Viewport
+            int ty = 2, tx = 1;
+            int expectedY = SystemInfo.graphicsUVStartsAtTop ? (irr.height - (ty + 1) * 8) : (ty * 8);
+            // Write sentinel via compute: CSClearProbes writes probeIdx 257 (tx=1, ty=2) to UAV[tx*8..+7, ty*8..+7]
+            int kClear = dd.FindKernel("CSClearProbes");
+            dd.SetInts(T + "ProbeGridDim", 32, 10, 32, P);
+            dd.SetInts(T + "AtlasLayout", 128, 80, 0, 0);
+            dd.SetInts(T + "ScrollOffset", 0, 0, 0, 0);
+            // Preserve all except gridCoord=(1,0,8) -> probeIdx = 1 + 8*32 = 257 (tx=1, ty=2)!
+            // Actually clear ALL with fullReset=-1 and distinct EquatorColor=(0.5, 0.25, 0.125), then overwrite ty=0..1 with black via CopyTexture?
+            // Simpler: preserveMin=(0,0,0), preserveMax=(32,10,32) with x<1 preserved? No: clear only outside preserveMin..preserveMax:
+            // Set preserveMin=(0,1,0), preserveMax=(32,10,32) -> clears ONLY y==0 (probeIdx 0..1023 -> ty=0..7), leaves y>=1 (ty>=8) BLACK!
+            dd.SetInts(T + "ClearScrollMin", 0, 1, 0, 0);
+            dd.SetInts(T + "ClearScrollMax", 32, 10, 32, 0);
+            dd.SetVector(T + "EquatorColor", new Vector4(0.5f, 0.25f, 0.125f, 1f));
+            dd.SetBuffer(kClear, T + "CoarseGrid", low);
+            dd.SetBuffer(kClear, T + "ProbeStatesRW", states);
+            dd.SetTexture(kClear, T + "IrradianceAtlasRW", irr);
+            dd.SetTexture(kClear, T + "DistanceAtlasRW", dist);
+            dd.Dispatch(kClear, (P + 63) / 64, 1, 1);
+
+            Graphics.Blit(irr, atlasFloat);
+            RenderTexture.active = atlasFloat;
+            texFull.ReadPixels(new Rect(0, 0, irr.width, irr.height), 0, 0, false);
+            texFull.Apply(false, false);
+            Color atFlipY = texFull.GetPixel(tx * 8 + 4, expectedY + 4);
+            Color atRawY = texFull.GetPixel(tx * 8 + 4, ty * 8 + 4);
+
+            Graphics.CopyTexture(irr, 0, 0, tx * 8, expectedY, 8, 8, copyRt, 0, 0, 0, 0);
+            Graphics.Blit(copyRt, copyFloat);
+            RenderTexture.active = copyFloat;
+            texTile.ReadPixels(new Rect(0, 0, 64, 8), 0, 0, false);
+            texTile.Apply(false, false);
+            Color atCopyFlip = texTile.GetPixel(4, 4);
+
+            Graphics.CopyTexture(irr, 0, 0, tx * 8, ty * 8, 8, 8, copyRt, 0, 0, 8, 0);
+            Graphics.Blit(copyRt, copyFloat);
+            RenderTexture.active = copyFloat;
+            texTile.ReadPixels(new Rect(0, 0, 64, 8), 0, 0, false);
+            texTile.Apply(false, false);
+            Color atCopyRaw = texTile.GetPixel(12, 4);
+
+            Log($"atlas orient uvTop={SystemInfo.graphicsUVStartsAtTop} fullFlip={atFlipY} fullRaw={atRawY} copyFlip={atCopyFlip} copyRaw={atCopyRaw}");
+            Check(atRawY.r > 0.5f && atFlipY.r < 0.01f, "Full atlas Blit+ReadPixels Y-orientation mismatch (expected RawY > 0.5)");
+            Check(atCopyRaw.r > 0.5f && atCopyFlip.r < 0.01f, "CopyTexture+Blit+ReadPixels Y-orientation mismatch (expected CopyRaw > 0.5)");
+        }
+        finally
+        {
+            RenderTexture.active = prevActive;
+        }
     }
 
     void CameraBaseline()
