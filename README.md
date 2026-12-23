@@ -2,6 +2,27 @@
 
 > **Vibecoded**
 
+| Before / До | After / После |
+| :---: | :---: |
+| ![Town house in the shade of a sunny square, without the mod](https://raw.githubusercontent.com/G4ndja/TSVoxelGI/main/docs/before_house.jpg) | ![Town house in the shade of a sunny square, with TSVoxelGI](https://raw.githubusercontent.com/G4ndja/TSVoxelGI/main/docs/after_house.jpg) |
+| ![Tavern lit by candles, with the roof cut away, without the mod](https://raw.githubusercontent.com/G4ndja/TSVoxelGI/main/docs/before_tavern.jpg) | ![Tavern lit by candles, with the roof cut away, with TSVoxelGI](https://raw.githubusercontent.com/G4ndja/TSVoxelGI/main/docs/after_tavern.jpg) |
+| ![Market stalls at night, without the mod](https://raw.githubusercontent.com/G4ndja/TSVoxelGI/main/docs/before_market.jpg) | ![Market stalls at night, with TSVoxelGI](https://raw.githubusercontent.com/G4ndja/TSVoxelGI/main/docs/after_market.jpg) |
+| ![Porch with a lantern on a sunny morning, without the mod](https://raw.githubusercontent.com/G4ndja/TSVoxelGI/main/docs/before_street.jpg) | ![Porch with a lantern on a sunny morning, with TSVoxelGI](https://raw.githubusercontent.com/G4ndja/TSVoxelGI/main/docs/after_street.jpg) |
+
+The house from the first row together with [TSCustomLut](https://thunderstore.io/c/talespire/p/TSModding/TSCustomLut/) / Дом из первой пары вместе с TSCustomLut:
+
+![Town house with TSVoxelGI and TSCustomLut](https://raw.githubusercontent.com/G4ndja/TSVoxelGI/main/docs/with_customlut.jpg)
+
+**I recommend using this mod with my other mods!**
+
+**Рекомендую использовать с другими моими модами!**
+
+- [TSDynamicWeatherEffects](https://thunderstore.io/c/talespire/p/TSModding/TSDynamicWeatherEffects/)
+- [TSCustomLut](https://thunderstore.io/c/talespire/p/TSModding/TSCustomLut/)
+- [TSTerrainGenerator](https://thunderstore.io/c/talespire/p/TSModding/TSTerrainGenerator/)
+- [TSDynamicFoV](https://thunderstore.io/c/talespire/p/TSModding/TSDynamicFoV/)
+- [TSDynamicLights](https://thunderstore.io/c/talespire/p/TSModding/TSDynamicLights/)
+
 ## English
 
 Light in TaleSpire stops at the first surface it hits. With TSVoxelGI it bounces on: a campfire warms the whole cave wall, a room glows through its open door, and corners under a roof get dark.
@@ -23,14 +44,13 @@ Light in TaleSpire stops at the first surface it hits. With TSVoxelGI it bounces
 
 ### Installation
 
-Import the ZIP as a local mod in **Gale** or **r2modman**. Only you need it.
+Install the mod with **Gale** or **r2modman**. Only you need it.
 
 ### Good to know
 
 - Needs DirectX 11 and a graphics card with some headroom.
-- **Spacing** under **Quality** sets how fine the light is. 1.0 is the finest and shows soft shadows under furniture. 2.0 reaches 40 metres instead of 32 and suits graphics cards with little memory.
-- Light is calculated around the place you look at, up to 32 or 40 metres away.
-- Up to version 0.5.1 the mod was called TSVoxelGIprototipe. Remove that copy: both together would light the board twice, so the new one does not start next to it.
+- Light is calculated around the place you look at, up to 32 metres away.
+- **Spacing** under **Quality** sets how fine the light is. 1 m is the finest and shows soft shadows under furniture. 2 m reaches 40 metres and suits graphics cards with little memory.
 
 ---
 
@@ -55,14 +75,13 @@ Import the ZIP as a local mod in **Gale** or **r2modman**. Only you need it.
 
 ### Установка
 
-Импортируйте ZIP как локальный мод в **Gale** или **r2modman**. Мод нужен только вам.
+Установите мод через **Gale** или **r2modman**. Он нужен только вам.
 
 ### Полезно знать
 
 - Нужны DirectX 11 и видеокарта с запасом.
-- **Шаг проб** в разделе **Качество** задаёт детальность света. 1.0 самый точный и показывает мягкие тени под мебелью. 2.0 достаёт до 40 метров вместо 32 и подходит видеокартам с малым объёмом памяти.
-- Свет рассчитывается вокруг места, на которое вы смотрите, на расстоянии до 32 или 40 метров.
-- До версии 0.5.1 мод назывался TSVoxelGIprototipe. Удалите ту копию: вместе они осветили бы доску дважды, поэтому рядом с ней новая версия не запускается.
+- Свет рассчитывается вокруг места, на которое вы смотрите, на расстоянии до 32 метров.
+- **Шаг проб** в разделе **Качество** задаёт детальность света. 1 м самый точный и показывает мягкие тени под мебелью. 2 м достаёт до 40 метров и подходит видеокартам с малым объёмом памяти.
 
 ---
 
