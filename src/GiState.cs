@@ -14,7 +14,7 @@ namespace TSVoxelGI
         public bool Russian;
         public float WindowX = -1f, WindowY = -1f;
 
-        public float GiIntensity, AmbientReplace, SkyWeight, SunBounce, TorchBounce, MultiBounce;
+        public float GiIntensity, IndoorDarkness, SkyWeight, SunBounce, TorchBounce, MultiBounce;
         public float Stability, NormalBias, ViewBias, ProbeSpacing;
         public int GiRadius, ProbesPerFrame, RaysPerProbe;
         public bool ProbeRelocation, ScreenColors;
@@ -33,7 +33,7 @@ namespace TSVoxelGI
         public void ResetDefaults()
         {
             GiIntensity = 1f;
-            AmbientReplace = 0.9f;
+            IndoorDarkness = 0.75f;
             SkyWeight = 1f;
             SunBounce = 1f;
             TorchBounce = 1f;

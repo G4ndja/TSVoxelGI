@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.6.1
+
+### English
+
+- Floors no longer turn black when you tilt the camera.
+- The ground keeps its light when you zoom far out and look down.
+- Closed rooms no longer reflect the sky, and it no longer shines through above tall furniture.
+- Indoor Darkness replaces the Ambient Replace slider. Rooms without lamps are a little brighter now.
+- Free cameras and photo mode light the place they look at, also from high above.
+
+### Русский
+
+- Пол больше не чернеет, когда вы наклоняете камеру.
+- Земля не теряет свет, если отдалиться и посмотреть сверху.
+- В закрытых комнатах больше не отражается небо, и оно не просвечивает над высокой мебелью.
+- Вместо «Замены Ambient» теперь ползунок «Темнота помещений». Комнаты без ламп стали немного светлее.
+- Свободная камера и фоторежим освещают то место, на которое смотрят, даже с большой высоты.
+
 ## v0.6.0
 
 ### English

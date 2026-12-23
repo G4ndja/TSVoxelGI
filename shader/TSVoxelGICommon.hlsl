@@ -252,17 +252,19 @@ float3 DDGISampleIrradiance(
             ProbeTileUV(probe, lookupNormal, perRow, TSVGI_IRR_TILE, TSVGI_IRR_INNER, atlasInvSize.xy), 0).rgb, 0.0);
         irr = irr * irr * irr * irr * irr;  // TSVGI_IRR_GAMMA
 
-        near += irr * (trilinear * weight);
-        nearWeight += trilinear * weight;
+        float dark = rcp(dot(irr, float3(0.2126, 0.7152, 0.0722)) + 0.002);
+        near += irr * (trilinear * weight * dark * dark);
+        nearWeight += trilinear * weight * dark * dark;
         weight *= trilinear * visible;
         seen += irr * weight;
         seenWeight += weight;
     }
 
     confidence = saturate(known * 2.0) * step(1e-6, nearWeight);
-    // In a gap that no probe can see, use the darker neighbours instead of black.
+    // No probe sees into a narrow gap. Take the darkest neighbours instead of black: the bright ones
+    // can be on the other side of the roof.
     float trust = smoothstep(0.0, 0.004, seenWeight);
-    float3 fallback = near * rcp(max(nearWeight, 1e-6)) * 0.25;
+    float3 fallback = near * rcp(max(nearWeight, 1e-6)) * 0.7;
     float3 result = lerp(fallback, seen * rcp(max(seenWeight, 1e-6)), trust);
     return result;
 }

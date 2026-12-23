@@ -66,6 +66,7 @@ namespace TSVoxelGI
         private static readonly int IdProbeParams = Shader.PropertyToID("_TSVGI_ProbeParams");
         private static readonly int IdSceneCopy = Shader.PropertyToID("_TSVGI_SceneCopy");
         private static readonly int IdAmbientCopy = Shader.PropertyToID("_TSVGI_GBufferAmbientCopy");
+        private static readonly int IdReflectionCopy = Shader.PropertyToID("_TSVGI_ReflectionCopy");
         private static readonly int IdInvViewProj = Shader.PropertyToID("_TSVGI_InvViewProj");
         private static readonly int IdVanillaSky = Shader.PropertyToID("_TSVGI_VanillaSky");
         private static readonly int IdVanillaEquator = Shader.PropertyToID("_TSVGI_VanillaEquator");
@@ -79,6 +80,9 @@ namespace TSVoxelGI
         private readonly int _invalidate, _classify, _place, _distance, _light, _blend;
         private readonly CommandBuffer _captureCmd = new CommandBuffer { name = "TSVoxelGI Ambient Capture" };
         private readonly CommandBuffer _compositeCmd = new CommandBuffer { name = "TSVoxelGI Composite" };
+        private readonly CommandBuffer _viewCmd = new CommandBuffer { name = "TSVoxelGI Debug View" };
+        private readonly MaterialPropertyBlock _viewBlock = new MaterialPropertyBlock();
+        private readonly RenderTargetIdentifier[] _screenTargets = { BuiltinRenderTextureType.CameraTarget, BuiltinRenderTextureType.Reflections };
         private readonly ProbeScheduler _scheduler = new ProbeScheduler();
         private readonly ActiveProbe[] _batch = new ActiveProbe[ProbeScheduler.MaxBatch];
         private readonly uint[] _noProbes = new uint[ProbeScheduler.MaskWords];
@@ -106,7 +110,8 @@ namespace TSVoxelGI
         private float _settingsSeen;
         private Camera _camera;
         private Vector2Int _screen;
-        private bool _hasAmbient, _hdr;
+        private bool _hasAmbient, _hasReflections, _hdr;
+        private DebugViewMode _view;
         private RenderTextureFormat _format;
         private GiState _state;
         private bool _disposed;
@@ -118,7 +123,6 @@ namespace TSVoxelGI
         public int ProbeCount => _probes;
         public int Radius => _radius;
         public int LastBatch { get; private set; }
-        public bool HasAmbientCopy => _hasAmbient;
         public Vector3 ProbeOrigin => _origin;
         public Vector3Int ProbeGrid => new Vector3Int(_gridX, _gridY, _gridZ);
         public RenderTexture IrradianceAtlas => _irradiance;
@@ -194,6 +198,7 @@ namespace TSVoxelGI
             {
                 _captureCmd.Clear();
                 _compositeCmd.Clear();
+                _viewCmd.Clear();
                 _commandsDirty = true;
                 return;
             }
@@ -541,6 +546,7 @@ namespace TSVoxelGI
                 _ambient = null;
                 // In LDR the lighting buffer is encoded, so the ambient light is estimated instead.
                 _hasAmbient = hdr && CreateAmbientCopy();
+                _hasReflections = hdr && GraphicsSettings.GetShaderMode(BuiltinShaderType.DeferredReflections) != BuiltinShaderMode.Disabled;
             }
 
             Matrix4x4 invViewProj = _camera.cameraToWorldMatrix * GL.GetGPUProjectionMatrix(_camera.projectionMatrix, false).inverse;
@@ -554,9 +560,15 @@ namespace TSVoxelGI
             GiUtil.Color(_material, IdVanillaSky, Lights.Sky, Mathf.Max(1f, RenderSettings.ambientIntensity));
             GiUtil.Color(_material, IdVanillaEquator, Lights.Equator, 1f);
             GiUtil.Color(_material, IdVanillaGround, Lights.Ground, 1f);
-            _material.SetVector(IdCompositeParams, new Vector4(state.GiIntensity, state.AmbientReplace, state.NormalBias, state.ViewBias));
+            _material.SetVector(IdCompositeParams, new Vector4(state.GiIntensity, 1f - state.IndoorDarkness, state.NormalBias, state.ViewBias));
             var view = state.HoldBefore ? DebugViewMode.Before : state.DebugView;
-            _material.SetVector(IdDebugParams, new Vector4((int)view, _hasAmbient ? 1f : 0f, 0f, 0f));
+            if (view != _view)
+            {
+                _view = view;
+                _commandsDirty = true;
+            }
+            bool hidden = view == DebugViewMode.Before;
+            _material.SetVector(IdDebugParams, ViewParams(hidden ? view : DebugViewMode.Final));
             Volume.SetFeedbackUniforms(screen.x, screen.y, state.ScreenColors);
             if (!_commandsDirty) return;
             _commandsDirty = false;
@@ -574,11 +586,31 @@ namespace TSVoxelGI
             _compositeCmd.GetTemporaryRT(IdSceneCopy, screen.x, screen.y, 0, FilterMode.Point, _format);
             _compositeCmd.Blit(BuiltinRenderTextureType.CameraTarget, IdSceneCopy);
             Volume.RecordFeedback(_compositeCmd, screen.x, screen.y, _masks);
-            _compositeCmd.SetRenderTarget(BuiltinRenderTextureType.CameraTarget);
+            if (_hasReflections)
+            {
+                _compositeCmd.GetTemporaryRT(IdReflectionCopy, screen.x, screen.y, 0, FilterMode.Point, _format);
+                _compositeCmd.Blit(BuiltinRenderTextureType.Reflections, IdReflectionCopy);
+                _compositeCmd.SetRenderTarget(_screenTargets, BuiltinRenderTextureType.CameraTarget);
+            }
+            else _compositeCmd.SetRenderTarget(BuiltinRenderTextureType.CameraTarget);
             _compositeCmd.DrawProcedural(Matrix4x4.identity, _material, PassComposite, MeshTopology.Triangles, 6, 1);
+            _compositeCmd.SetRenderTarget(BuiltinRenderTextureType.CameraTarget);
             CompositeRecorded?.Invoke(_compositeCmd, screen);
             _compositeCmd.ReleaseTemporaryRT(IdSceneCopy);
+            if (_hasReflections) _compositeCmd.ReleaseTemporaryRT(IdReflectionCopy);
+
+            _viewCmd.Clear();
+            if (_view == DebugViewMode.Final || hidden) return;
+            _viewBlock.SetVector(IdDebugParams, ViewParams(_view));
+            _viewCmd.GetTemporaryRT(IdSceneCopy, screen.x, screen.y, 0, FilterMode.Point, _format);
+            _viewCmd.Blit(BuiltinRenderTextureType.CameraTarget, IdSceneCopy);
+            _viewCmd.SetRenderTarget(BuiltinRenderTextureType.CameraTarget);
+            _viewCmd.DrawProcedural(Matrix4x4.identity, _material, PassComposite, MeshTopology.Triangles, 6, 1, _viewBlock);
+            _viewCmd.ReleaseTemporaryRT(IdSceneCopy);
         }
+
+        /// <summary>The value of _TSVGI_DebugParams that draws a view.</summary>
+        public Vector4 ViewParams(DebugViewMode view) => new Vector4((int)view, _hasAmbient ? 1f : 0f, _hasReflections ? 1f : 0f, 0f);
 
         /// <summary>Lets diagnostics append passes while the scene copy still exists.</summary>
         public event Action<CommandBuffer, Vector2Int> CompositeRecorded;
@@ -609,6 +641,8 @@ namespace TSVoxelGI
             camera.depthTextureMode |= DepthTextureMode.Depth;
             camera.AddCommandBuffer(CameraEvent.BeforeReflections, _captureCmd);
             camera.AddCommandBuffer(CameraEvent.AfterFinalPass, _compositeCmd);
+            // The game adds reflections and fog in between. A debug view must not show them.
+            camera.AddCommandBuffer(CameraEvent.AfterImageEffectsOpaque, _viewCmd);
             _commandsDirty = true;
         }
 
@@ -618,10 +652,12 @@ namespace TSVoxelGI
             {
                 _camera.RemoveCommandBuffer(CameraEvent.BeforeReflections, _captureCmd);
                 _camera.RemoveCommandBuffer(CameraEvent.AfterFinalPass, _compositeCmd);
+                _camera.RemoveCommandBuffer(CameraEvent.AfterImageEffectsOpaque, _viewCmd);
             }
             _camera = null;
             _captureCmd.Clear();
             _compositeCmd.Clear();
+            _viewCmd.Clear();
             _commandsDirty = true;
         }
 
@@ -632,6 +668,7 @@ namespace TSVoxelGI
             Detach();
             _captureCmd.Release();
             _compositeCmd.Release();
+            _viewCmd.Release();
             Volume?.Dispose();
             Lights.Dispose();
             _active?.Release();

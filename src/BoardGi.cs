@@ -1,5 +1,7 @@
 using System;
 using System.IO;
+using Bouncyrock.Physics;
+using Unity.Physics;
 using UnityEngine;
 
 namespace TSVoxelGI
@@ -8,6 +10,7 @@ namespace TSVoxelGI
     internal sealed class BoardGi : IDisposable
     {
         private const string BundleResource = "TSVoxelGI.Shader";
+        private readonly CollisionFilter _surfaces = BouncePhysicsLayers.GetQueryFilterByLayerNames("Tile", "Props", "Board Mat");
 
         private readonly GiState _state;
         private readonly GiRenderer _renderer;
@@ -16,6 +19,7 @@ namespace TSVoxelGI
         private readonly StabilityMeter _meter;
         private readonly AssetBundle _bundle;
         private Camera _camera;
+        private Vector3? _freeFocus;
 
         public BoardGi(GiState state, Action<string> info, Action<string> warn)
         {
@@ -89,17 +93,33 @@ namespace TSVoxelGI
         }
 
         /// <summary>The place the player looks at. Probes are laid out around it.</summary>
-        private static Vector3 FocusPoint(Camera camera)
+        private Vector3 FocusPoint(Camera camera)
         {
             Transform eye = camera.transform;
-            Vector3 ahead = eye.position + eye.forward * 12f;
-            // The free camera of photo mode has no pivot and reports zero.
-            if (PhotoModeBoardTool.IsEnabled || CameraController.GetCurrentMode() is FreeFlyCameraMode) return ahead;
-            Vector3 pivot = CameraController.ControllerPosition;
-            float distance = Vector3.Distance(pivot, eye.position);
-            if (!(distance < 75f)) return ahead;
-            // With a low camera the pivot can be behind the next house. Center on what is in between.
-            return Vector3.Lerp(eye.position, pivot, Mathf.Clamp(14f / Mathf.Max(distance, 1f), 0.7f, 1f));
+            if (!PhotoModeBoardTool.IsEnabled && CameraController.GetCurrentMode() is RootTargetCameraMode)
+            {
+                _freeFocus = null;
+                return GiMath.Focus(eye.position, CameraController.ControllerPosition);
+            }
+            // Free cameras have no pivot. Take the surface in the middle of the screen.
+            Vector3 target = eye.position + eye.forward * LookAhead(eye);
+            Vector3 way = target - eye.position;
+            way.y = 0f;
+            if (way.magnitude > 24f) target -= way * (1f - 24f / way.magnitude);
+            Vector3 focus = GiMath.Focus(eye.position, target);
+            // Glancing over a table edge must not throw the probe grid back and forth.
+            if (_freeFocus is Vector3 last && Vector3.Distance(last, focus) < 25f)
+                focus = Vector3.Lerp(last, focus, 1f - Mathf.Exp(-4f * Time.unscaledDeltaTime));
+            _freeFocus = focus;
+            return focus;
+        }
+
+        private float LookAhead(Transform eye)
+        {
+            const float Reach = 80f, Nothing = 12f;
+            if (!PhysicsEngine.TryGetDefaultEngine(out PhysicsEngine engine) || !engine.PhysicsWorld.IsCreated) return Nothing;
+            var ray = new RaycastInput { Start = eye.position, End = eye.position + eye.forward * Reach, Filter = _surfaces };
+            return engine.PhysicsWorld.CastRay(ray, out Unity.Physics.RaycastHit hit) ? hit.Fraction * Reach : Nothing;
         }
 
         public void Restart()

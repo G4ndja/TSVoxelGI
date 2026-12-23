@@ -36,7 +36,7 @@ Shader "Hidden/TSVoxelGI/Pipeline"
             ENDCG
         }
 
-        // 3: replace the game's flat ambient light with probe light (AfterFinalPass).
+        // 3: replace the game's flat ambient light with probe light and correct its reflections (AfterFinalPass).
         Pass
         {
             Name "GI_COMPOSITE"
@@ -52,6 +52,7 @@ Shader "Hidden/TSVoxelGI/Pipeline"
             sampler2D _CameraGBufferTexture2;
             sampler2D _TSVGI_SceneCopy;
             sampler2D _TSVGI_GBufferAmbientCopy;
+            sampler2D _TSVGI_ReflectionCopy;
 
             Texture2D<float4> _TSVGI_IrradianceAtlas;
             Texture2D<float2> _TSVGI_DistanceAtlas;
@@ -71,19 +72,19 @@ Shader "Hidden/TSVoxelGI/Pipeline"
             float4 _TSVGI_VanillaSky;       // w = ambient intensity
             float4 _TSVGI_VanillaEquator;
             float4 _TSVGI_VanillaGround;
-            float4 _TSVGI_CompositeParams;  // x = GI intensity, y = ambient replace, z = normal bias, w = view bias
-            float4 _TSVGI_DebugParams;      // x = view, y = 1 when the ambient copy exists
+            float4 _TSVGI_CompositeParams;  // x = GI intensity, y = share of the game's ambient light left in the dark, z = normal bias, w = view bias
+            float4 _TSVGI_DebugParams;      // x = view, y = 1 when the ambient copy exists, z = 1 when the reflections do
 
             // Ambient light that the game already added to this pixel.
-            float3 GameAmbient(float2 uv, float3 n, float3 albedo, float ao, float3 scene)
+            float3 GameAmbient(float2 uv, float3 estimate, float3 albedo, float ao, float3 scene, out float occlusion)
             {
-                float3 estimate = EvalAnalyticalAmbient(n, _TSVGI_VanillaSky.rgb, _TSVGI_VanillaEquator.rgb, _TSVGI_VanillaGround.rgb);
+                occlusion = 1.0;
                 if (_TSVGI_DebugParams.y < 0.5)
                     return min(estimate * albedo * ao, scene);
 
                 float4 captured = tex2D(_TSVGI_GBufferAmbientCopy, uv);
                 // Screen-space occlusion may darken ambient light after the capture.
-                float occlusion = captured.a > 1e-4 ? saturate(ao * rcp(captured.a)) : 1.0;
+                occlusion = captured.a > 1e-4 ? saturate(ao * rcp(captured.a)) : 1.0;
                 // The captured buffer also holds emission. That must stay on screen.
                 float3 most = max(estimate * (1.35 * max(_TSVGI_VanillaSky.w, 1.0)), 0.04) * max(albedo, 0.02) * max(ao, 0.05);
                 return min(min(max(captured.rgb, 0.0) * occlusion, most), scene);
@@ -136,7 +137,9 @@ Shader "Hidden/TSVoxelGI/Pipeline"
                 return float4(scene.rgb * 0.25 + float3(0.25, 0.03, 0.03) + edge * 0.5, scene.a);
             }
 
-            float4 CompositeFrag(ScreenVarying i) : SV_Target
+            // reflection: what the game took from its reflection probes. Its screen-space reflections
+            // subtract that again later, so both must stay equal.
+            float4 Composite(ScreenVarying i, inout float3 reflection)
             {
                 float4 scene = tex2D(_TSVGI_SceneCopy, i.uv);
                 int view = (int)round(_TSVGI_DebugParams.x);
@@ -173,11 +176,34 @@ Shader "Hidden/TSVoxelGI/Pipeline"
                 blend *= confidence;
 
                 if (view == 4) return float4(blend.xxx, scene.a);
-                float3 gi = irradiance * (_TSVGI_CompositeParams.x * blend);
-                if (view == 1) return float4(gi, scene.a);
+                float3 gi = irradiance * _TSVGI_CompositeParams.x;
+                if (view == 1) return float4(gi * blend, scene.a);
 
-                float3 ambient = GameAmbient(i.uv, n, gb0.rgb, gb0.a, scene.rgb) * (_TSVGI_CompositeParams.y * blend);
-                return float4(max(scene.rgb - ambient, 0.0) + gi * gb0.rgb * gb0.a, scene.a);
+                // Where the sky is hidden, a little of the flat light stays, or closed rooms are pitch black.
+                // Under an open sky nothing is missing, and GI replaces all of it.
+                float3 flatLight = EvalAnalyticalAmbient(n, _TSVGI_VanillaSky.rgb, _TSVGI_VanillaEquator.rgb, _TSVGI_VanillaGround.rgb);
+                float3 missing = 1.0 - saturate(gi * rcp(max(flatLight, 1e-4)));
+                float occlusion;
+                float3 ambient = GameAmbient(i.uv, flatLight, gb0.rgb, gb0.a, scene.rgb, occlusion);
+                ambient *= 1.0 - _TSVGI_CompositeParams.y * missing;
+                // The same share of the sky is missing in reflections. The game mirrors it even in a cellar.
+                float3 hidden = reflection * missing * ((1.0 - _TSVGI_CompositeParams.y) * blend);
+                reflection -= hidden;
+                return float4(max(scene.rgb - ambient * blend - hidden * occlusion, 0.0) + gi * gb0.rgb * (gb0.a * blend), scene.a);
+            }
+
+            struct CompositeTargets
+            {
+                float4 color : SV_Target0;
+                float4 reflection : SV_Target1;
+            };
+
+            CompositeTargets CompositeFrag(ScreenVarying i)
+            {
+                CompositeTargets o;
+                o.reflection = _TSVGI_DebugParams.z > 0.5 ? tex2D(_TSVGI_ReflectionCopy, i.uv) : 0.0;
+                o.color = Composite(i, o.reflection.rgb);
+                return o;
             }
             ENDCG
         }

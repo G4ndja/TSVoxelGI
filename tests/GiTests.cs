@@ -6,6 +6,7 @@ using TSVoxelGI;
 using UnityEditor;
 using UnityEngine;
 using UnityEngine.Rendering;
+using UnityEngine.Rendering.PostProcessing;
 using Object = UnityEngine.Object;
 
 /// <summary>A small board made of cubes. The camera and the voxelizer see the same meshes.</summary>
@@ -18,14 +19,14 @@ internal sealed class TestBoard : IVoxelSource, IDisposable
     private readonly MaterialPropertyBlock _block = new MaterialPropertyBlock();
     public bool Available = true;
 
-    public MeshRenderer Box(Vector3 min, Vector3 max, Color color, Texture texture = null, Color emission = default)
+    public MeshRenderer Box(Vector3 min, Vector3 max, Color color, Texture texture = null, Color emission = default, float gloss = 0f, bool cutAway = false)
     {
         var cube = GameObject.CreatePrimitive(PrimitiveType.Cube);
         cube.transform.SetParent(_root.transform);
         cube.transform.position = (min + max) * 0.5f;
         cube.transform.localScale = max - min;
         var material = new Material(Shader.Find("Standard")) { color = color.gamma, mainTexture = texture };
-        material.SetFloat("_Glossiness", 0f);
+        material.SetFloat("_Glossiness", gloss);
         material.SetFloat("_SpecularHighlights", 0f);
         if (emission.maxColorComponent > 0f)
         {
@@ -38,6 +39,8 @@ internal sealed class TestBoard : IVoxelSource, IDisposable
         renderer.sharedMaterial = material;
         renderer.lightProbeUsage = LightProbeUsage.Off;
         renderer.reflectionProbeUsage = ReflectionProbeUsage.Off;
+        // The game hides roofs above the cut plane. They stay in the voxels.
+        renderer.enabled = !cutAway;
         _parts.Add((renderer, cube.GetComponent<MeshFilter>().sharedMesh, color, texture));
         return renderer;
     }
@@ -135,6 +138,29 @@ internal sealed class Rig : IDisposable
         Gi.Lights.Ground = ground;
     }
 
+    /// <summary>The sky in every glossy surface and the screen-space reflections of the game.</summary>
+    public void Reflections()
+    {
+        _reflection = new Cubemap(16, TextureFormat.RGBAHalf, true);
+        var pixels = Enumerable.Repeat(Gi.Lights.Sky, 256).ToArray();
+        for (int face = 0; face < 6; ++face) _reflection.SetPixels(pixels, (CubemapFace)face);
+        _reflection.Apply(true);
+        RenderSettings.customReflection = _reflection;
+        RenderSettings.reflectionIntensity = 1f;
+        var layer = Camera.gameObject.AddComponent<PostProcessLayer>();
+        layer.Init(AssetDatabase.LoadAssetAtPath<PostProcessResources>("Packages/com.unity.postprocessing/PostProcessing/PostProcessResources.asset"));
+        layer.volumeLayer = 1;
+        layer.volumeTrigger = Camera.transform;
+        layer.fog.enabled = false;
+        layer.finalBlitToCameraTarget = false;
+        var ssr = ScriptableObject.CreateInstance<ScreenSpaceReflections>();
+        ssr.enabled.Override(true);
+        _volume = PostProcessManager.instance.QuickVolume(0, 100f, ssr);
+    }
+
+    private Cubemap _reflection;
+    private PostProcessVolume _volume;
+
     public void Lamp(Vector3 position, float range, Color color, bool onScreen = true)
     {
         Lamps.Add(new GiPointLight
@@ -159,7 +185,7 @@ internal sealed class Rig : IDisposable
     {
         Camera.transform.position = from;
         Camera.transform.LookAt(at);
-        Focus = at;
+        Focus = GiMath.Focus(from, at);
     }
 
     public void Frames(int count)
@@ -220,6 +246,9 @@ internal sealed class Rig : IDisposable
     public void Dispose()
     {
         Gi.Dispose();
+        if (_volume != null) RuntimeUtilities.DestroyVolume(_volume, true, true);
+        RenderSettings.customReflection = null;
+        Object.DestroyImmediate(_reflection);
         Board.Dispose();
         foreach (var l in _lights) Object.DestroyImmediate(l);
         var target = Camera.targetTexture;
@@ -482,7 +511,7 @@ public static class GiTests
     private static bool _running;
 
     /// <summary>Builds the shader bundle and runs everything. build.ps1 calls this.</summary>
-    public static void All() => Guard(() => { BuildVoxelGiShader.Build(); Logic(); Sources(); Changes(); Quality(); });
+    public static void All() => Guard(() => { BuildVoxelGiShader.Build(); Logic(); Sources(); Changes(); Quality(); Views(); });
 
     private static void Guard(Action tests)
     {
@@ -549,7 +578,7 @@ public static class GiTests
         using (var rig = new Rig())
         {
             rig.Board.Box(new Vector3(-30, -0.5f, -30), new Vector3(30, 0, 30), Gray);
-            rig.State.AmbientReplace = 1f;
+            rig.State.IndoorDarkness = 1f;
             rig.State.ScreenColors = false;
             rig.Sky(new Color(0.3f, 0.3f, 0.3f), new Color(0.3f, 0.3f, 0.3f), new Color(0.3f, 0.3f, 0.3f));
             rig.Look(new Vector3(0, 6, -6), Vector3.zero);
@@ -715,6 +744,91 @@ public static class GiTests
     // -------------------------------------------------------------------------------------------
     // Bookkeeping without a scene
     // -------------------------------------------------------------------------------------------
+
+    // -------------------------------------------------------------------------------------------
+    // Does the light stay the same when only the camera turns?
+    // -------------------------------------------------------------------------------------------
+
+    /// <summary>A closed room with a glossy floor under a bright sky. The roof is cut away on screen.</summary>
+    private static Rig CutAwayRoom()
+    {
+        var rig = new Rig();
+        rig.Board.Box(new Vector3(-30, -0.5f, -30), new Vector3(30, 0, 30), new Color(0.2f, 0.2f, 0.2f));
+        rig.Board.Box(new Vector3(-6, 0, -12), new Vector3(6, 0.5f, 12), new Color(0.1f, 0.1f, 0.1f), gloss: 0.45f);
+        rig.Board.Box(new Vector3(-6.5f, 0, -12.5f), new Vector3(-6, 3.5f, 12.5f), Gray);
+        rig.Board.Box(new Vector3(6, 0, -12.5f), new Vector3(6.5f, 3.5f, 12.5f), Gray);
+        rig.Board.Box(new Vector3(-6, 0, 12), new Vector3(6, 3.5f, 12.5f), Gray);
+        rig.Board.Box(new Vector3(-6, 0, -12.5f), new Vector3(6, 3.5f, -12), Gray);
+        rig.Board.Box(new Vector3(-6.5f, 3.5f, -12.5f), new Vector3(6.5f, 4, 12.5f), Gray, cutAway: true);
+        rig.Board.Box(new Vector3(-6, 0.5f, 3), new Vector3(-5, 2.7f, 8), Gray);   // a cupboard, 80 cm below the ceiling
+        rig.Sky(new Color(0.4f, 0.4f, 0.4f), new Color(0.11f, 0.11f, 0.11f), new Color(0.024f, 0.024f, 0.024f));
+        rig.Lamp(new Vector3(5.5f, 2, 2), 6f, new Color(1.5f, 1.5f, 1.5f));
+        rig.Reflections();
+        return rig;
+    }
+
+    private static Vector3 Orbit(Vector3 pivot, float distance, float pitch) =>
+        pivot + Quaternion.Euler(pitch, 0f, 0f) * Vector3.back * distance;
+
+    private static readonly float[] Pitches = { 18f, 25f, 32f, 40f, 50f, 65f, 85f };
+
+    private static string Tilt(Rig rig, Vector3 point, float distance, DebugViewMode view, out float darkest, out float brightest)
+    {
+        var seen = new List<float>();
+        foreach (float pitch in Pitches)
+        {
+            rig.Look(Orbit(point, distance, pitch), point);
+            rig.Frames(100);
+            rig.State.DebugView = view;
+            rig.Frames(5);
+            seen.Add(At(rig, Rig.Read(rig.Camera.targetTexture), point));
+            rig.State.DebugView = DebugViewMode.Final;
+        }
+        darkest = seen.Min();
+        brightest = seen.Max();
+        return $"{view}, camera pitch {Pitches[0]} to {Pitches[Pitches.Length - 1]}: {string.Join(" ", seen.Select(v => v.ToString("F4")))}";
+    }
+
+    public static void Views() => Guard(() =>
+    {
+        using (var rig = CutAwayRoom())
+        {
+            var floor = new Vector3(0, 0.5f, 8.5f);
+            Log("room floor, " + Tilt(rig, floor, 10f, DebugViewMode.Before, out float gameLow, out float gameHigh));
+            Log("room floor, " + Tilt(rig, floor, 10f, DebugViewMode.GiOnly, out float low, out float high));
+            Check(low > 0f && high < low * 1.12f, "GI on a floor depends on the camera pitch");
+            Log("room floor, " + Tilt(rig, floor, 10f, DebugViewMode.Final, out low, out high));
+            Check(high / low < gameHigh / gameLow * 1.1f, "The mod makes a floor change with the camera pitch");
+            Check(low > gameLow * 0.2f, "A room without lamps is pitch black");
+            rig.State.IndoorDarkness = 0f;
+            Tilt(rig, floor, 10f, DebugViewMode.Final, out low, out high);
+            Check(low > gameLow * 0.97f && high < gameHigh * 1.15f, "Zero indoor darkness must keep the light of the game");
+            rig.State.IndoorDarkness = 1f;
+            // No probe in the room sees the gap above the cupboard. The bright ones above the roof must not fill it.
+            foreach (float spacing in new[] { 1f, 1.5f, 2f })
+            {
+                rig.State.ProbeSpacing = spacing;
+                var gap = new Vector3(-5.5f, 2.7f, 5.5f);
+                rig.Look(new Vector3(-2, 7, 5.5f), gap);
+                rig.Frames(200);
+                float light = Gi(rig, gap), right = new Reference(rig).Irradiance(gap, Vector3.up, 3000);
+                Log($"gap above a cupboard, spacing {spacing}: {light:F4}, should be {right:F4}, sky 0.4");
+                Check(light < right + 0.02f, "The sky shines through the roof");
+            }
+        }
+        using (var rig = new Rig())
+        {
+            rig.Board.Box(new Vector3(-60, -0.5f, -60), new Vector3(60, 0, 60), Gray);
+            rig.Board.Box(new Vector3(4, 0, 4), new Vector3(8, 5, 8), Gray);
+            rig.Sky(new Color(0.4f, 0.4f, 0.4f), new Color(0.11f, 0.11f, 0.11f), new Color(0.024f, 0.024f, 0.024f));
+            foreach (float spacing in new[] { 1f, 2f })
+            {
+                rig.State.ProbeSpacing = spacing;
+                Log($"ground from 45 m, spacing {spacing}, " + Tilt(rig, Vector3.zero, 45f, DebugViewMode.GiOnly, out float low, out float high));
+                Check(low > 0.2f && high < low * 1.05f, "The ground loses light when the camera tilts");
+            }
+        }
+    });
 
     public static void Logic() => Guard(() =>
     {

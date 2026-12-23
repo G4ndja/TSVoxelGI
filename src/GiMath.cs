@@ -20,6 +20,19 @@ namespace TSVoxelGI
             return Mathf.Min(visits < 8 ? visits / (visits + 1.5f) : visits / (visits + 2f), byTime);
         }
 
+        /// <summary>
+        /// Center of the lit area for a camera that looks at a target. With a low camera the target can
+        /// be behind the next house, so the center moves towards the camera, but never up: under a
+        /// steep camera the ground would drop out of the probe grid.
+        /// </summary>
+        public static Vector3 Focus(Vector3 eye, Vector3 target)
+        {
+            Vector3 way = target - eye;
+            way.y = 0f;
+            float length = way.magnitude;
+            return length <= 14f ? target : target - way * (1f - Mathf.Max(14f / length, 0.7f));
+        }
+
         public static int Mod(int x, int m)
         {
             int r = x % m;

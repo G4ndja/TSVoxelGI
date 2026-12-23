@@ -66,7 +66,7 @@ namespace TSVoxelGI
         {
             RenderTexture target = _view >= 0 ? _picture : _look;
             if (!_state.Measuring || target == null) return;
-            _block.SetVector(IdDebugParams, new Vector4((int)(_view >= 0 ? Views[_view] : DebugViewMode.GiOnly), _renderer.HasAmbientCopy ? 1f : 0f, 0f, 0f));
+            _block.SetVector(IdDebugParams, _renderer.ViewParams(_view >= 0 ? Views[_view] : DebugViewMode.GiOnly));
             cmd.SetRenderTarget(target);
             cmd.DrawProcedural(Matrix4x4.identity, _renderer.Material, PassComposite, MeshTopology.Triangles, 6, 1, _block);
             cmd.SetRenderTarget(BuiltinRenderTextureType.CameraTarget);
@@ -159,7 +159,7 @@ Probes: {_renderer.ProbeCount} in the grid, {_renderer.Scheduler.UsefulCount} ne
 Lights: {lights.CountOf(GiLightKind.Native)} board, {lights.CountOf(GiLightKind.Scene)} scene, {lights.CountOf(GiLightKind.Dynamic)} TSDynamicLights, {lights.Dropped} over the limit
 Sun {lights.Sun}, direction {lights.ToSun}. Sky {lights.Sky}, equator {lights.Equator}, ground {lights.Ground}
 Camera {camera.transform.position}, probe origin {_renderer.ProbeOrigin}, voxel origin {_renderer.Volume.Origin}
-Settings: GI {_state.GiIntensity}, ambient {_state.AmbientReplace}, sky {_state.SkyWeight}, sun {_state.SunBounce}, lamps {_state.TorchBounce}, bounces {_state.MultiBounce}, stability {_state.Stability}, spacing {_state.ProbeSpacing}, radius {_state.GiRadius}, probes {_state.ProbesPerFrame}, rays {_state.RaysPerProbe}
+Settings: GI {_state.GiIntensity}, indoor darkness {_state.IndoorDarkness}, sky {_state.SkyWeight}, sun {_state.SunBounce}, lamps {_state.TorchBounce}, bounces {_state.MultiBounce}, stability {_state.Stability}, spacing {_state.ProbeSpacing}, radius {_state.GiRadius}, probes {_state.ProbesPerFrame}, rays {_state.RaysPerProbe}
 "));
             GUIUtility.systemCopyBuffer = _folder;
             _info($"Flicker report: typical {typical:P2}, worst 1% {worst:P2}. {_folder}");

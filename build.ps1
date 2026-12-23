@@ -59,7 +59,7 @@ if ($Stale -or !$SkipTests) {
     # The project stays in obj, so the next run skips the import.
     $Lab = Join-Path $Root 'obj\UnityTests'
     New-Item -ItemType Directory -Force -Path "$Lab\Assets\Editor", "$Lab\Packages", "$Lab\ProjectSettings" | Out-Null
-    [IO.File]::WriteAllText("$Lab\Packages\manifest.json", '{"dependencies":{"com.unity.modules.assetbundle":"1.0.0","com.unity.modules.physics":"1.0.0"}}')
+    [IO.File]::WriteAllText("$Lab\Packages\manifest.json", '{"dependencies":{"com.unity.modules.assetbundle":"1.0.0","com.unity.modules.physics":"1.0.0","com.unity.modules.imgui":"1.0.0","com.unity.postprocessing":"3.2.2"}}')
     [IO.File]::WriteAllText("$Lab\ProjectSettings\ProjectVersion.txt", "m_EditorVersion: $(Split-Path (Split-Path (Split-Path $Unity)) -Leaf)")
     foreach ($name in $Shaders) { Copy-Item -LiteralPath (Join-Path $Root "shader\$name") -Destination "$Lab\Assets" -Force }
     foreach ($name in $Core) { Copy-Item -LiteralPath (Join-Path $Root "src\$name") -Destination "$Lab\Assets\Editor" -Force }

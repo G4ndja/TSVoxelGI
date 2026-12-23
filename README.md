@@ -18,7 +18,7 @@ Light in TaleSpire stops at the first surface it hits. With TSVoxelGI it bounces
 
 - **F8** or the **Voxel GI** button on the right side opens the menu. **Esc** closes it. Change the key in the config editor of your mod manager.
 - Hold **Hold: Before** to see the picture without the mod. Right-click a slider to reset it.
-- **Ambient Replace** sets how dark interiors get. Lower it if you cannot see the board.
+- **Indoor Darkness** sets how dark rooms without lamps get. Lower it if you cannot see the board.
 - **Check for flicker** watches the board for 10 seconds and saves a report with pictures. Do not move the camera.
 
 ### Installation
@@ -49,7 +49,7 @@ Import the ZIP as a local mod in **Gale** or **r2modman**. Only you need it.
 
 - **F8** или кнопка **Воксельный GI** справа открывает меню. **Esc** закрывает его. Сменить клавишу можно в редакторе настроек менеджера модов.
 - Удерживайте **Удерж.: До**, чтобы увидеть картинку без мода. ПКМ по ползунку возвращает исходное значение.
-- **Замена Ambient** задаёт, насколько темно в помещениях. Уменьшите её, если доску плохо видно.
+- **Темнота помещений** задаёт, насколько темно в комнатах без ламп. Уменьшите её, если доску плохо видно.
 - **Проверить мерцание** 10 секунд следит за доской и сохраняет отчёт с картинками. Камеру в это время не двигайте.
 
 ### Установка

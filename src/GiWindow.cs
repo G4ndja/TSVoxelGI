@@ -200,7 +200,7 @@ namespace TSVoxelGI
             GUILayout.BeginVertical(_sectionStyle);
             GUILayout.Label(ru ? "Баланс GI" : "GI Lighting", _headerStyle);
             changed |= DrawSlider(0, ru ? "Сила GI" : "GI Intensity", ref _state.GiIntensity, 0f, 2.5f, 1.0f, "F2");
-            changed |= DrawSlider(1, ru ? "Замена Ambient" : "Ambient Replace", ref _state.AmbientReplace, 0f, 1.0f, 0.9f, "P0");
+            changed |= DrawSlider(1, ru ? "Темнота помещений" : "Indoor Darkness", ref _state.IndoorDarkness, 0f, 1.0f, 0.75f, "P0");
             changed |= DrawSlider(2, ru ? "Свет неба" : "Sky GI Weight", ref _state.SkyWeight, 0f, 2.0f, 1.0f, "F2");
             changed |= DrawSlider(3, ru ? "Отскок солнца" : "Sun Bounce", ref _state.SunBounce, 0f, 3.0f, 1.0f, "F2");
             changed |= DrawSlider(4, ru ? "Отскок факелов" : "Torch Bounce", ref _state.TorchBounce, 0f, 3.0f, 1.0f, "F2");

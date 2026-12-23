@@ -15,7 +15,7 @@ namespace TSVoxelGI
     {
         public const string PluginGuid = "com.g4ndja.talespire.voxelgi";
         public const string PluginName = "TSVoxelGI";
-        public const string PluginVersion = "0.6.0";
+        public const string PluginVersion = "0.6.1";
         private const string OldGuid = "com.g4ndja.tsvoxelgiprototipe";
 
         private const float SaveDelay = 0.4f;
@@ -61,7 +61,7 @@ namespace TSVoxelGI
             Float("UI", "WindowY", "Window position. -1: default.", -1f, 10000f, () => _state.WindowY, v => _state.WindowY = v);
             Bool("GI", "Enabled", "Show global illumination.", () => _state.Enabled, v => _state.Enabled = v);
             Float("GI", "Intensity", "Brightness of the bounced light.", 0f, 2.5f, () => _state.GiIntensity, v => _state.GiIntensity = v);
-            Float("GI", "AmbientReplace", "How much of the game's flat ambient light GI replaces.", 0f, 1f, () => _state.AmbientReplace, v => _state.AmbientReplace = v);
+            Float("GI", "IndoorDarkness", "How dark closed rooms get without lamps. 0: as bright as without the mod.", 0f, 1f, () => _state.IndoorDarkness, v => _state.IndoorDarkness = v);
             Float("GI", "SkyWeight", "Light from the sky.", 0f, 2f, () => _state.SkyWeight, v => _state.SkyWeight = v);
             Float("GI", "SunBounce", "Bounced sunlight.", 0f, 3f, () => _state.SunBounce, v => _state.SunBounce = v);
             Float("GI", "TorchBounce", "Bounced light of torches and other lamps.", 0f, 3f, () => _state.TorchBounce, v => _state.TorchBounce = v);
