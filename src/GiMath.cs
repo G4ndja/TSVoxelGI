@@ -49,6 +49,16 @@ namespace TSVoxelGI
             return Positive(linearIntensity ? color.linear * intensity : (color * intensity).linear);
         }
 
+        /// <summary>The same as LightFalloff in TSVoxelGIDDGI.compute.</summary>
+        public static float Falloff(float distance, float range, bool dynamicLight)
+        {
+            float x = distance / range;
+            if (x >= 1f) return 0f;
+            return dynamicLight
+                ? (1f - x * x) * (1f - x * x) / (1f + 0.24f * distance * distance)
+                : Mathf.Clamp01((1f - x) * 5f) / (1f + 25f * x * x);
+        }
+
         public static Color Positive(Color c) => new Color(Mathf.Max(0f, c.r), Mathf.Max(0f, c.g), Mathf.Max(0f, c.b), 1f);
 
         public static float MaxChannel(Color c) => Mathf.Max(c.r, Mathf.Max(c.g, c.b));

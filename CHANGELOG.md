@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.6.3
+
+### English
+
+- Boards with hundreds of torches get all of their bounced light. Before, up to a quarter of it was missing in crowded places.
+- Torches and the sun bounce more light by default, and the light is finer. If you already have the mod, press Reset All to get the new look.
+- Sliders stop at round values, and Torch Bounce goes up to 5.
+
+### Русский
+
+- На досках с сотнями факелов теперь виден весь отражённый свет. Раньше в людных местах пропадала до четверти.
+- Факелы и солнце по умолчанию отражаются сильнее, а сам свет стал детальнее. Если мод уже стоит, нажмите «Сброс всех», чтобы получить новый вид.
+- Ползунки встают на круглые значения, а «Отскок факелов» идёт до 5.
+
 ## v0.6.2
 
 ### English

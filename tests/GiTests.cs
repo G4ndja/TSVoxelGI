@@ -996,8 +996,42 @@ public static class GiTests
             Check(Put(Lamp(10, 1), Lamp(30, 1)) && lights.Changes.Count == 1 && Mathf.Abs(lights.Changes[0].center.x - 20f) < 0.1f, "Removed lamp");
             Put(Lamp(10, 1), Lamp(30, 5));
             Check(lights.Changes.Count == 1, "Lamp turned up");
-            Put(Enumerable.Range(0, 60).Select(i => Lamp(10 + i * 0.01f, 1)).ToArray());
-            Check(lights.Dropped > 0, "Overfull cell is not reported");
+            Put(Enumerable.Range(0, 90).Select(i => Lamp(10 + i * 0.001f, 1 + i)).ToArray());
+            Check(lights.Dropped == 90 - LightScene.MaxPerCluster, $"{lights.Dropped} lamps over the limit are reported");
+
+            // A city: 400 lamps on 45 x 45 m. No place may lose the light of its lamps.
+            var random = new System.Random(3);
+            float R(float a, float b) => a + (float)random.NextDouble() * (b - a);
+            var city = new GiPointLight[400];
+            for (int i = 0; i < city.Length; ++i)
+            {
+                float power = R(0.5f, 3f);
+                city[i] = new GiPointLight
+                {
+                    PositionRange = new Vector4(R(20, 65), R(1, 6), R(20, 65), R(4, 9)),
+                    ColorIntensity = new Vector4(power, power, power, i % 5 == 0 ? -1f : 1f),
+                    DirectionCone = new Vector4(0, -1, 0, -2)
+                };
+            }
+            Put(city);
+            var counts = new uint[32 * 4 * 32];
+            var indices = new uint[counts.Length * LightScene.MaxPerCluster];
+            lights.ClusterCounts.GetData(counts);
+            lights.ClusterIndices.GetData(indices);
+            float worst = 1f;
+            for (int i = 0; i < 3000; ++i)
+            {
+                var place = new Vector3(R(12, 73), R(0, 7), R(12, 73));
+                float Light(GiPointLight l) => l.ColorIntensity.x * GiMath.Falloff(Vector3.Distance(place, l.PositionRange), l.PositionRange.w, l.ColorIntensity.w < 0f);
+                int cell = (int)(place.x / 3f) + 32 * ((int)(place.z / 3f) + 32 * (int)(place.y / 8f));
+                float all = city.Sum(Light), kept = 0f;
+                for (int k = 0; k < counts[cell]; ++k) kept += Light(city[indices[cell * LightScene.MaxPerCluster + k]]);
+                if (all > 0.02f) worst = Mathf.Min(worst, kept / all);
+            }
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            for (int i = 1; i <= 30; ++i) { city[0].PositionRange.x = 20 + i; Put(city); }
+            Log($"city of 400 lamps: every place keeps at least {worst:P1} of its light, {lights.Dropped} over the limit, {clock.Elapsed.TotalMilliseconds / 30:F2} ms when a lamp moves");
+            Check(worst > 0.95f, "Lamps are lost on a board with many of them");
         }
 
         foreach (Vector4 q in ProbeScheduler.BuildRotations()) Check(Mathf.Abs(q.magnitude - 1f) < 1e-4f, "Rotation");

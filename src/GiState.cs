@@ -28,6 +28,8 @@ namespace TSVoxelGI
         public string Message = string.Empty;
         public float MessageUntil;
 
+        public static readonly GiState Defaults = new GiState();
+
         public GiState() => ResetDefaults();
 
         public void ResetDefaults()
@@ -35,13 +37,13 @@ namespace TSVoxelGI
             GiIntensity = 1f;
             IndoorDarkness = 0.75f;
             SkyWeight = 1f;
-            SunBounce = 1f;
-            TorchBounce = 1f;
+            SunBounce = 2f;
+            TorchBounce = 3f;
             MultiBounce = 0.9f;
             Stability = 0.97f;
             NormalBias = 0.22f;
             ViewBias = 0.16f;
-            ProbeSpacing = 1.5f;
+            ProbeSpacing = 1f;
             GiRadius = 32;
             ProbesPerFrame = 768;
             RaysPerProbe = 64;

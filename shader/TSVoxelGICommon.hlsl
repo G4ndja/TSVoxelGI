@@ -17,11 +17,11 @@
 #define TSVGI_DIST_INNER 14
 #define TSVGI_DIST_TILE 16
 
-// Light clusters over the voxel volume. Must match LightClusters.cs.
-#define TSVGI_CLUSTER_X 16
+// Light clusters over the voxel volume. Must match LightScene.cs.
+#define TSVGI_CLUSTER_X 32
 #define TSVGI_CLUSTER_Y 4
-#define TSVGI_CLUSTER_Z 16
-#define TSVGI_CLUSTER_MAX_LIGHTS 32
+#define TSVGI_CLUSTER_Z 32
+#define TSVGI_CLUSTER_MAX_LIGHTS 64
 
 // Probe masks live in one buffer: visible, near geometry, needs a trace.
 #define TSVGI_MASK_WORDS 2816

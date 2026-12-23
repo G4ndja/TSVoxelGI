@@ -15,7 +15,7 @@ namespace TSVoxelGI
     {
         public const string PluginGuid = "com.g4ndja.talespire.voxelgi";
         public const string PluginName = "TSVoxelGI";
-        public const string PluginVersion = "0.6.2";
+        public const string PluginVersion = "0.6.3";
         private const string OldGuid = "com.g4ndja.tsvoxelgiprototipe";
 
         private const float SaveDelay = 0.4f;
@@ -64,7 +64,7 @@ namespace TSVoxelGI
             Float("GI", "IndoorDarkness", "How dark closed rooms get without lamps. 0: as bright as without the mod.", 0f, 1f, () => _state.IndoorDarkness, v => _state.IndoorDarkness = v);
             Float("GI", "SkyWeight", "Light from the sky.", 0f, 2f, () => _state.SkyWeight, v => _state.SkyWeight = v);
             Float("GI", "SunBounce", "Bounced sunlight.", 0f, 3f, () => _state.SunBounce, v => _state.SunBounce = v);
-            Float("GI", "TorchBounce", "Bounced light of torches and other lamps.", 0f, 3f, () => _state.TorchBounce, v => _state.TorchBounce = v);
+            Float("GI", "TorchBounce", "Bounced light of torches and other lamps.", 0f, 5f, () => _state.TorchBounce, v => _state.TorchBounce = v);
             Float("GI", "MultiBounce", "Strength of the second and later bounces.", 0f, 1f, () => _state.MultiBounce, v => _state.MultiBounce = v);
             Float("Probes", "Stability", "Higher is steadier, lower follows changes faster.", 0.6f, 0.97f, () => _state.Stability, v => _state.Stability = v);
             Float("Probes", "NormalBias", "Distance from a surface to its light sample, in metres.", 0.05f, 1f, () => _state.NormalBias, v => _state.NormalBias = v);

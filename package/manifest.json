@@ -1,6 +1,6 @@
 {
   "name": "TSVoxelGI",
-  "version_number": "0.6.2",
+  "version_number": "0.6.3",
   "website_url": "https://github.com/G4ndja/TSVoxelGI",
   "description": "Vibecoded bounced light for TaleSpire. Torches, the sun and the sky light the surfaces around them, and closed rooms get dark. Runs only on your screen. Needs DirectX 11. EN/RU UI.",
   "dependencies": [

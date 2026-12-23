@@ -19,16 +19,17 @@ namespace TSVoxelGI
 
     /// <summary>
     /// Everything that lights the board for GI: sun, ambient colors and local lamps.
-    /// Lamps are sorted into a 16x4x16 grid over the voxel volume, so a ray hit only tests the
-    /// lamps around it. The grid is rebuilt when a lamp appears, moves or disappears, not when a
+    /// Lamps are sorted into a 32x4x32 grid over the voxel volume, so a ray hit only tests the
+    /// lamps that matter there. The grid is rebuilt when a lamp appears, moves or disappears, not when a
     /// torch flickers.
     /// </summary>
     internal sealed class LightScene : IDisposable
     {
         public const int MaxLights = 1024;
-        private const int ClusterX = 16, ClusterY = 4, ClusterZ = 16;
+        private const int ClusterX = 32, ClusterY = 4, ClusterZ = 32;
         private const int ClusterCount = ClusterX * ClusterY * ClusterZ;
-        public const int MaxPerCluster = 32;
+        public const int MaxPerCluster = 64;
+        private const float TooWeak = 0.001f;   // the shader skips light below 0.002, and flames flicker
 
         private readonly GiPointLight[] _lights = new GiPointLight[MaxLights];
         private readonly GiLightKind[] _kinds = new GiLightKind[MaxLights];
@@ -36,13 +37,15 @@ namespace TSVoxelGI
         private readonly int[] _byPower = new int[MaxLights];
         private readonly uint[] _clusterCounts = new uint[ClusterCount];
         private readonly uint[] _clusterIndices = new uint[ClusterCount * MaxPerCluster];
+        private readonly float[] _clusterScores = new float[ClusterCount * MaxPerCluster];
+        private readonly bool[] _cut = new bool[MaxLights];
         private readonly Comparison<int> _strongestFirst;
         private readonly Vector4[] _lastPlace = new Vector4[MaxLights];
         private readonly float[] _lastPower = new float[MaxLights];
         private int _lastCount;
         private readonly List<Bounds> _changes = new List<Bounds>(16);
         private Vector3 _clusterOrigin;
-        private int _overLimit, _overCluster;
+        private int _overLimit, _overCluster;    // lamps, not places
         private bool _dirty = true;
 
         public Color Sky = new Color(0.25f, 0.28f, 0.34f);
@@ -136,7 +139,7 @@ namespace TSVoxelGI
                     }
                     else _lastPower[i] = Mathf.Lerp(_lastPower[i], _power[i], 0.1f);
                 }
-                return false;
+                return _changes.Count > 0;
             }
 
             if (_lastCount > 0)
@@ -178,7 +181,7 @@ namespace TSVoxelGI
         private void BuildClusters(Vector3 origin, Vector3 size)
         {
             Array.Clear(_clusterCounts, 0, ClusterCount);
-            _overCluster = 0;
+            Array.Clear(_cut, 0, Count);
             for (int i = 0; i < Count; ++i) _byPower[i] = i;
             SortByPower();
             Vector3 cell = new Vector3(size.x / ClusterX, size.y / ClusterY, size.z / ClusterZ);
@@ -187,6 +190,8 @@ namespace TSVoxelGI
             {
                 int light = _byPower[n];
                 Vector4 p = _lights[light].PositionRange;
+                float strength = _power[light] / Mathf.Max(p.w, 0.01f);
+                bool dynamic = _lights[light].ColorIntensity.w < 0f;
                 Vector3 pos = (Vector3)p - origin;
                 float r = p.w + 0.25f;    // a lamp may sway before the grid is rebuilt
                 int x0 = Cell(pos.x - r, cell.x, ClusterX), x1 = Cell(pos.x + r, cell.x, ClusterX);
@@ -197,16 +202,32 @@ namespace TSVoxelGI
                 for (int x = x0; x <= x1; ++x)
                 {
                     float dx = Outside(pos.x, x * cell.x, cell.x), dy = Outside(pos.y, y * cell.y, cell.y), dz = Outside(pos.z, z * cell.z, cell.z);
-                    if (dx * dx + dy * dy + dz * dz >= r * r) continue;
-                    int cluster = x + ClusterX * (z + ClusterZ * y);
-                    uint used = _clusterCounts[cluster];
-                    if (used == MaxPerCluster) { _overCluster++; continue; }
-                    _clusterIndices[cluster * MaxPerCluster + (int)used] = (uint)light;
-                    _clusterCounts[cluster] = used + 1u;
+                    float away = dx * dx + dy * dy + dz * dz;
+                    if (away >= r * r) continue;
+                    float score = strength * GiMath.Falloff(Mathf.Max(0f, (float)Math.Sqrt(away) - 0.25f), p.w, dynamic);
+                    if (score > TooWeak) Put(x + ClusterX * (z + ClusterZ * y), light, score);
                 }
             }
+            _overCluster = 0;
+            for (int i = 0; i < Count; ++i) if (_cut[i]) _overCluster++;
             ClusterCounts.SetData(_clusterCounts);
             ClusterIndices.SetData(_clusterIndices);
+        }
+
+        /// <summary>A full cell keeps the lamps that are brightest in it, not the brightest on the board.</summary>
+        private void Put(int cluster, int light, float score)
+        {
+            int first = cluster * MaxPerCluster, slot = first + (int)_clusterCounts[cluster];
+            if (_clusterCounts[cluster] < MaxPerCluster) _clusterCounts[cluster]++;
+            else
+            {
+                slot = first;
+                for (int i = first + 1; i < first + MaxPerCluster; ++i) if (_clusterScores[i] < _clusterScores[slot]) slot = i;
+                if (_clusterScores[slot] >= score) { _cut[light] = true; return; }
+                _cut[_clusterIndices[slot]] = true;
+            }
+            _clusterIndices[slot] = (uint)light;
+            _clusterScores[slot] = score;
         }
 
         private void SortByPower()

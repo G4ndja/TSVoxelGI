@@ -199,12 +199,12 @@ namespace TSVoxelGI
             // Section 1: Lighting Balance
             GUILayout.BeginVertical(_sectionStyle);
             GUILayout.Label(ru ? "Баланс GI" : "GI Lighting", _headerStyle);
-            changed |= DrawSlider(0, ru ? "Сила GI" : "GI Intensity", ref _state.GiIntensity, 0f, 2.5f, 1.0f, "F2");
-            changed |= DrawSlider(1, ru ? "Темнота помещений" : "Indoor Darkness", ref _state.IndoorDarkness, 0f, 1.0f, 0.75f, "P0");
-            changed |= DrawSlider(2, ru ? "Свет неба" : "Sky GI Weight", ref _state.SkyWeight, 0f, 2.0f, 1.0f, "F2");
-            changed |= DrawSlider(3, ru ? "Отскок солнца" : "Sun Bounce", ref _state.SunBounce, 0f, 3.0f, 1.0f, "F2");
-            changed |= DrawSlider(4, ru ? "Отскок факелов" : "Torch Bounce", ref _state.TorchBounce, 0f, 3.0f, 1.0f, "F2");
-            changed |= DrawSlider(5, ru ? "Мульти-отскок" : "Multi-Bounce", ref _state.MultiBounce, 0f, 1.0f, 0.9f, "P0");
+            changed |= DrawSlider(0, ru ? "Сила GI" : "GI Intensity", ref _state.GiIntensity, 0f, 2.5f, GiState.Defaults.GiIntensity, "F2");
+            changed |= DrawSlider(1, ru ? "Темнота помещений" : "Indoor Darkness", ref _state.IndoorDarkness, 0f, 1.0f, GiState.Defaults.IndoorDarkness, "P0");
+            changed |= DrawSlider(2, ru ? "Свет неба" : "Sky GI Weight", ref _state.SkyWeight, 0f, 2.0f, GiState.Defaults.SkyWeight, "F2");
+            changed |= DrawSlider(3, ru ? "Отскок солнца" : "Sun Bounce", ref _state.SunBounce, 0f, 3.0f, GiState.Defaults.SunBounce, "F2");
+            changed |= DrawSlider(4, ru ? "Отскок факелов" : "Torch Bounce", ref _state.TorchBounce, 0f, 5.0f, GiState.Defaults.TorchBounce, "F2");
+            changed |= DrawSlider(5, ru ? "Мульти-отскок" : "Multi-Bounce", ref _state.MultiBounce, 0f, 1.0f, GiState.Defaults.MultiBounce, "P0");
             GUILayout.EndVertical();
 
             GUILayout.Space(6f);
@@ -288,9 +288,9 @@ namespace TSVoxelGI
                 }
                 changed |= DrawRadiusSlider(ru ? "Радиус GI (м)" : "GI Radius (m)", ref _state.GiRadius, maxRad);
 
-                changed |= DrawSlider(6, ru ? "Стабильность" : "Stability", ref _state.Stability, 0.60f, 0.97f, 0.97f, "F2");
-                changed |= DrawSlider(7, ru ? "Normal Bias" : "Normal Bias", ref _state.NormalBias, 0.05f, 1.00f, 0.22f, "F2");
-                changed |= DrawSlider(8, ru ? "View Bias" : "View Bias", ref _state.ViewBias, 0.0f, 0.80f, 0.16f, "F2");
+                changed |= DrawSlider(6, ru ? "Стабильность" : "Stability", ref _state.Stability, 0.60f, 0.97f, GiState.Defaults.Stability, "F2");
+                changed |= DrawSlider(7, ru ? "Normal Bias" : "Normal Bias", ref _state.NormalBias, 0.05f, 1.00f, GiState.Defaults.NormalBias, "F2");
+                changed |= DrawSlider(8, ru ? "View Bias" : "View Bias", ref _state.ViewBias, 0.0f, 0.80f, GiState.Defaults.ViewBias, "F2");
 
                 GUILayout.Space(2f);
                 GUILayout.BeginHorizontal();
@@ -407,8 +407,11 @@ namespace TSVoxelGI
             bool modified = reset;
             if (!reset && Mathf.Abs(next - value) > 0.0005f)
             {
+                // Round values are hard to hit with the mouse.
+                float step = max - min > 1.5f ? 0.05f : 0.01f;
+                next = Mathf.Clamp(Mathf.Round(next / step) * step, min, max);
+                modified = Mathf.Abs(next - value) > 0.0005f;
                 value = next;
-                modified = true;
             }
 
             if (float.IsNaN(_sliderCachedVals[slot]) || Mathf.Abs(value - _sliderCachedVals[slot]) > 0.0005f)
