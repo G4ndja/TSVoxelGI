@@ -15,7 +15,7 @@ namespace TSVoxelGI
     {
         public const string PluginGuid = "com.g4ndja.talespire.voxelgi";
         public const string PluginName = "TSVoxelGI";
-        public const string PluginVersion = "0.6.1";
+        public const string PluginVersion = "0.6.2";
         private const string OldGuid = "com.g4ndja.tsvoxelgiprototipe";
 
         private const float SaveDelay = 0.4f;

@@ -14,6 +14,7 @@ RWStructuredBuffer<uint> _TSVGI_VoxelAlbedoRW;
 RWStructuredBuffer<uint> _TSVGI_VoxelEmissionRW;
 RWStructuredBuffer<uint> _TSVGI_ColorCandidates;
 RWStructuredBuffer<uint> _TSVGI_EmissionCandidates;
+RWTexture3D<float> _TSVGI_SolidityRW;    // the voxel bits once more, for smooth lookups on screen
 
 StructuredBuffer<uint> _TSVGI_ShiftSource;
 RWStructuredBuffer<uint> _TSVGI_ShiftTarget;
@@ -234,6 +235,7 @@ void CSMergeVoxels(uint3 id : SV_DispatchThreadID)
             _TSVGI_VoxelEmissionRW[i] = (keep ? _TSVGI_VoxelEmissionRW[i] & 0x00ffffffu : 0u) | ((covered * 255u / 4u) << 24);
             _TSVGI_ColorCandidates[i] = 0u;
             _TSVGI_EmissionCandidates[i] = 0u;
+            _TSVGI_SolidityRW[uint3(base + int3(x, row >> 2, row & 3u))] = solid ? 1.0 : 0.0;
         }
     }
     _TSVGI_CoarseGridRW[CoarseFlatIndex(int3(id))] = flags;

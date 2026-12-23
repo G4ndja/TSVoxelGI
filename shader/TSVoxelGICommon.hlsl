@@ -199,10 +199,11 @@ float3 SurfaceBias(float3 n, float3 v, float normalBias, float viewBias, float s
 
 // -----------------------------------------------------------------------------
 // Irradiance from the eight probes around a point (Majercik et al. 2019, 2021)
+// slack: softens what counts as visible, in metres. For points that are inside something small.
 // confidence: 1 = probe light, 0 = no probe has been traced here yet.
 // -----------------------------------------------------------------------------
 float3 DDGISampleIrradiance(
-    float3 worldPos, float3 biasedPos, float3 surfaceNormal, float3 lookupNormal,
+    float3 worldPos, float3 biasedPos, float slack, float3 surfaceNormal, float3 lookupNormal,
     float3 probeOrigin, float3 probeSpacing, int3 scrollOffset, int3 dims, uint perRow, float4 atlasInvSize,
     Texture2D<float4> irrAtlas, Texture2D<float2> distAtlas, SamplerState linearClamp,
     StructuredBuffer<float4> probeStates, out float confidence)
@@ -221,7 +222,7 @@ float3 DDGISampleIrradiance(
         int3 grid = base + corner;
         uint probe = StorageCoordToProbeIndex(ToroidalMod(grid + scrollOffset, dims), dims);
         float3 tri = lerp(1.0 - alpha, alpha, float3(corner));
-        float trilinear = max(0.001, tri.x * tri.y * tri.z);
+        float trilinear = tri.x * tri.y * tri.z;
 
         float4 state = probeStates[probe];
         if (state.w >= 0.0 && state.w < 0.8) continue;
@@ -242,7 +243,7 @@ float3 DDGISampleIrradiance(
         float visible = 1.0;
         if (distance > moments.x)
         {
-            float variance = max(moments.y - moments.x * moments.x, 0.0025);
+            float variance = max(moments.y - moments.x * moments.x, 0.0025 + slack * slack);
             float excess = distance - moments.x;
             visible = variance * rcp(variance + excess * excess);
             visible *= visible * visible;
@@ -263,7 +264,7 @@ float3 DDGISampleIrradiance(
     confidence = saturate(known * 2.0) * step(1e-6, nearWeight);
     // No probe sees into a narrow gap. Take the darkest neighbours instead of black: the bright ones
     // can be on the other side of the roof.
-    float trust = smoothstep(0.0, 0.004, seenWeight);
+    float trust = smoothstep(0.0, 0.03, seenWeight);
     float3 fallback = near * rcp(max(nearWeight, 1e-6)) * 0.7;
     float3 result = lerp(fallback, seen * rcp(max(seenWeight, 1e-6)), trust);
     return result;

@@ -436,7 +436,7 @@ void CSTraceLight(uint3 groupId : SV_GroupID, uint3 local : SV_GroupThreadID)
         {
             float confidence;
             float3 bias = SurfaceBias(normal, -dir, _TSVGI_ProbeParams.x, _TSVGI_ProbeParams.y, _TSVGI_ProbeSpacing.x);
-            float3 bounce = DDGISampleIrradiance(pos, pos + bias, normal, normal,
+            float3 bounce = DDGISampleIrradiance(pos, pos + bias, 0.0, normal, normal,
                 _TSVGI_ProbeOrigin.xyz, _TSVGI_ProbeSpacing.xyz, _TSVGI_ScrollOffset.xyz, _TSVGI_ProbeGridDim.xyz,
                 (uint)_TSVGI_AtlasLayout.x, _TSVGI_AtlasInvSize, _TSVGI_IrradianceAtlasRO, _TSVGI_DistanceAtlasRO,
                 sampler_TSVGI_IrradianceAtlasRO, _TSVGI_ProbeStatesRO, confidence);

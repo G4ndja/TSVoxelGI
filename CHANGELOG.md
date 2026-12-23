@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.6.2
+
+### English
+
+- No more hard-edged squares of light and shadow around chairs, tree roots and other small things. They also changed shape when the camera turned.
+
+### Русский
+
+- У стульев, корней деревьев и других мелких предметов больше нет квадратных пятен света и тени с резкими краями. Раньше они ещё и меняли форму при повороте камеры.
+
 ## v0.6.1
 
 ### English

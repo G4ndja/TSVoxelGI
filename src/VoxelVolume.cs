@@ -51,6 +51,8 @@ namespace TSVoxelGI
         private static readonly int IdGridOriginSize = Shader.PropertyToID("_TSVGI_GridOriginSize");
         private static readonly int IdFeedbackParams = Shader.PropertyToID("_TSVGI_FeedbackParams");
         private static readonly int IdFeedbackTarget = Shader.PropertyToID("_TSVGI_FeedbackTarget");
+        private static readonly int IdSolidity = Shader.PropertyToID("_TSVGI_Solidity");
+        private static readonly int IdSolidityRW = Shader.PropertyToID("_TSVGI_SolidityRW");
 
         // Order of the 16 pixels of a 4x4 block. Every four frames touch all its quarters.
         private static readonly byte[] PixelOrder = { 0, 10, 2, 8, 5, 15, 7, 13, 1, 11, 3, 9, 4, 14, 6, 12 };
@@ -59,7 +61,7 @@ namespace TSVoxelGI
         private readonly int _clear, _copy, _shift, _resolve, _merge;
         private readonly CommandBuffer _raster = new CommandBuffer { name = "TSVoxelGI Voxelize" };
         private readonly ComputeBuffer _previousBits, _colorCandidates, _emissionCandidates;
-        private readonly RenderTexture _rasterTarget;
+        private readonly RenderTexture _rasterTarget, _solidity;
         private readonly int[] _shiftInts = new int[4];
         private int _frame;
         private float _nextResolve;
@@ -102,6 +104,19 @@ namespace TSVoxelGI
                     hideFlags = HideFlags.HideAndDontSave
                 };
                 if (!_rasterTarget.Create()) throw new InvalidOperationException("Cannot create the voxel raster target.");
+                _solidity = new RenderTexture(X, Y, 0, RenderTextureFormat.R8, RenderTextureReadWrite.Linear)
+                {
+                    name = "TSVoxelGI Solidity",
+                    dimension = TextureDimension.Tex3D,
+                    volumeDepth = Z,
+                    enableRandomWrite = true,
+                    filterMode = FilterMode.Bilinear,
+                    wrapMode = TextureWrapMode.Clamp,
+                    hideFlags = HideFlags.HideAndDontSave
+                };
+                if (!_solidity.Create()) throw new InvalidOperationException("Cannot create the voxel texture.");
+                Compute.SetTexture(_merge, IdSolidityRW, _solidity);
+                material.SetTexture(IdSolidity, _solidity);
 
                 Bind(_clear, IdBitsRW, Bits); Bind(_clear, IdPrevious, _previousBits); Bind(_clear, IdCoarseRW, Coarse);
                 Bind(_clear, IdAlbedoRW, Albedo); Bind(_clear, IdEmissionRW, Emission);
@@ -134,7 +149,7 @@ namespace TSVoxelGI
         /// </summary>
         public bool Rebuild(IVoxelSource source, Vector3 origin, bool forgetColors)
         {
-            if (!_rasterTarget.IsCreated() && !_rasterTarget.Create()) return false;
+            if (!_rasterTarget.IsCreated() && !_rasterTarget.Create() || !_solidity.IsCreated() && !_solidity.Create()) return false;
             if (!source.Prepare(new Bounds(origin + Size * 0.5f, Size))) return false;
 
             Vector3Int shift = Valid ? Vector3Int.RoundToInt((origin - Origin) / CellSize) : Vector3Int.zero;
@@ -232,6 +247,7 @@ namespace TSVoxelGI
             _colorCandidates?.Release();
             _emissionCandidates?.Release();
             GiUtil.Destroy(_rasterTarget);
+            GiUtil.Destroy(_solidity);
             GiUtil.Destroy(Compute);
         }
     }

@@ -27,7 +27,8 @@ Import the ZIP as a local mod in **Gale** or **r2modman**. Only you need it.
 
 ### Good to know
 
-- Needs DirectX 11 and a graphics card with some headroom. If the game gets slower, choose a **Spacing** of 2.0 in the **Adv** section.
+- Needs DirectX 11 and a graphics card with some headroom.
+- **Spacing** in the **Adv** section sets how fine the light is. 1.0 is the finest and shows soft shadows under furniture. 2.0 reaches 40 metres instead of 32 and needs about 100 MB less video memory.
 - Light is calculated around the place you look at, up to 32 or 40 metres away.
 - Up to version 0.5.1 the mod was called TSVoxelGIprototipe. Remove that copy: both together would light the board twice, so the new one does not start next to it.
 
@@ -58,7 +59,8 @@ Import the ZIP as a local mod in **Gale** or **r2modman**. Only you need it.
 
 ### Полезно знать
 
-- Нужны DirectX 11 и видеокарта с запасом. Если игра замедлилась, выберите **Шаг проб** 2.0 в разделе **Доп**.
+- Нужны DirectX 11 и видеокарта с запасом.
+- **Шаг проб** в разделе **Доп** задаёт детальность света. 1.0 самый точный и показывает мягкие тени под мебелью. 2.0 достаёт до 40 метров вместо 32 и занимает примерно на 100 МБ меньше видеопамяти.
 - Свет рассчитывается вокруг места, на которое вы смотрите, на расстоянии до 32 или 40 метров.
 - До версии 0.5.1 мод назывался TSVoxelGIprototipe. Удалите ту копию: вместе они осветили бы доску дважды, поэтому рядом с ней новая версия не запускается.
 

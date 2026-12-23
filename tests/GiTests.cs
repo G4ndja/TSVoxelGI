@@ -41,6 +41,7 @@ internal sealed class TestBoard : IVoxelSource, IDisposable
         renderer.reflectionProbeUsage = ReflectionProbeUsage.Off;
         // The game hides roofs above the cut plane. They stay in the voxels.
         renderer.enabled = !cutAway;
+        cube.GetComponent<Collider>().enabled = !cutAway;
         _parts.Add((renderer, cube.GetComponent<MeshFilter>().sharedMesh, color, texture));
         return renderer;
     }
@@ -511,7 +512,7 @@ public static class GiTests
     private static bool _running;
 
     /// <summary>Builds the shader bundle and runs everything. build.ps1 calls this.</summary>
-    public static void All() => Guard(() => { BuildVoxelGiShader.Build(); Logic(); Sources(); Changes(); Quality(); Views(); });
+    public static void All() => Guard(() => { BuildVoxelGiShader.Build(); Logic(); Sources(); Changes(); Quality(); Views(); Furniture(); });
 
     private static void Guard(Action tests)
     {
@@ -770,6 +771,105 @@ public static class GiTests
     private static Vector3 Orbit(Vector3 pivot, float distance, float pitch) =>
         pivot + Quaternion.Euler(pitch, 0f, 0f) * Vector3.back * distance;
 
+    /// <summary>A dark long table with chairs, thin things that fill whole voxels. A lamp shines from one side.</summary>
+    private static Rig Tavern()
+    {
+        var rig = new Rig();
+        var b = rig.Board;
+        for (int i = 1; i <= 4; ++i) b.Box(new Vector3(-8, -0.5f * i, -8), new Vector3(8, 0.5f - 0.5f * i, 8), Gray);   // thick ground
+        b.Box(new Vector3(-8.5f, 0, -8), new Vector3(-8, 4, 8), Gray);
+        b.Box(new Vector3(8, 0, -8), new Vector3(8.5f, 4, 8), Gray);
+        b.Box(new Vector3(-8, 0, 8), new Vector3(8, 4, 8.5f), Gray);
+        b.Box(new Vector3(-8, 0, -8.5f), new Vector3(8, 4, -8), Gray);
+        b.Box(new Vector3(-8.5f, 4, -8.5f), new Vector3(8.5f, 4.5f, 8.5f), Gray, cutAway: true);
+        b.Box(new Vector3(-3, 0.9f, -5), new Vector3(-0.6f, 1.05f, 5), Gray);
+        b.Box(new Vector3(-2.9f, 0, -5), new Vector3(-2.7f, 0.9f, 5), Gray);
+        for (int i = 0; i < 4; ++i)
+        {
+            float x = -0.35f, z = -3.6f + i * 1.9f;
+            foreach (var leg in new[] { new Vector2(0, 0), new Vector2(0.5f, 0), new Vector2(0, 0.5f), new Vector2(0.5f, 0.5f) })
+                b.Box(new Vector3(x + leg.x, 0, z + leg.y), new Vector3(x + leg.x + 0.08f, 0.5f, z + leg.y + 0.08f), Gray);
+            b.Box(new Vector3(x, 0.5f, z), new Vector3(x + 0.58f, 0.58f, z + 0.58f), Gray);
+            b.Box(new Vector3(x + 0.5f, 0.58f, z), new Vector3(x + 0.58f, 1.2f, z + 0.58f), Gray);
+        }
+        rig.Lamp(new Vector3(6, 2.4f, 0), 9f, new Color(4, 4, 4));
+        rig.State.ScreenColors = false;
+        return rig;
+    }
+
+    private static bool OnFloor(Rig rig, int x, int y) =>
+        Physics.Raycast(rig.Camera.ScreenPointToRay(new Vector3(x + 0.5f, y + 0.5f)), out var hit, 100f) && Mathf.Abs(hit.point.y) < 0.01f;
+
+    /// <summary>
+    /// Light on the floor around a chair, from close up while the camera orbits it. The edge of a soft shadow
+    /// is smooth at 2 mm per pixel. A jump from one voxel to the next stays a jump.
+    /// </summary>
+    private static string AroundChair(Rig rig, out float edge, out float turn)
+    {
+        int w = rig.Camera.targetTexture.width, h = rig.Camera.targetTexture.height;
+        var middle = new Vector3(-0.06f, 0f, 0.49f);
+        var points = new List<Vector3>();
+        for (float x = -0.45f; x <= 0.46f; x += 0.05f)
+            for (float z = -0.45f; z <= 0.46f; z += 0.05f) points.Add(middle + new Vector3(x, 0, z));
+        var last = new float[points.Count];
+        float sum = 0f, count = 0f;
+        var steps = new List<float>();
+        var turns = new List<float>();
+        rig.Camera.fieldOfView = 12f;
+        rig.State.DebugView = DebugViewMode.GiOnly;
+        for (int yaw = 0; yaw < 360; yaw += 4)
+        {
+            rig.Look(middle + Quaternion.Euler(50f, yaw, 0f) * Vector3.back * 6f, middle);
+            rig.Frames(2);
+            var view = Rig.Read(rig.Camera.targetTexture);
+            for (int i = 0; i < points.Count; ++i)
+            {
+                Vector3 eye = rig.Camera.transform.position, p = rig.Camera.WorldToScreenPoint(points[i]);
+                bool visible = p.x > 2 && p.y > 2 && p.x < w - 3 && p.y < h - 3 &&
+                    Physics.Raycast(eye, points[i] - eye, out var hit, 100f) && Vector3.Distance(hit.point, points[i]) < 0.02f;
+                float light = visible ? view[(int)p.x + (int)p.y * w].g : 0f;
+                if (visible && last[i] > 0f) turns.Add(Mathf.Abs(light - last[i]));
+                last[i] = light;
+                sum += light;
+                count += visible ? 1f : 0f;
+            }
+            if (yaw % 40 != 0) continue;
+            for (int y = 4; y < h - 4; y += 3)
+                for (int x = 4; x < w - 4; ++x)
+                {
+                    float step = Mathf.Abs(view[y * w + x + 1].g - view[y * w + x].g);
+                    // Rays are slow, so only suspicious pixels are checked for being floor, with their neighbours.
+                    if (step > 0.02f * sum / count && OnFloor(rig, x, y) && OnFloor(rig, x + 1, y) && OnFloor(rig, x - 2, y) && OnFloor(rig, x + 3, y)) steps.Add(step);
+                    else steps.Add(0f);
+                }
+        }
+        rig.State.DebugView = DebugViewMode.Final;
+        rig.Camera.fieldOfView = 60f;
+        float mean = sum / count;
+        steps.Sort();
+        turns.Sort();
+        edge = steps[(int)(steps.Count * 0.9998f)] / mean;
+        turn = turns[(int)(turns.Count * 0.995f)] / mean;
+        return $"floor around a chair: jumps between pixels {edge:P1}, change when the camera turns by 4 degrees {turn:P1}";
+    }
+
+    public static void Furniture() => Guard(() =>
+    {
+        using (var rig = Tavern())
+            foreach (float spacing in new[] { 1f, 2f })
+            {
+                rig.State.ProbeSpacing = spacing;
+                rig.Look(new Vector3(3, 6, -4), new Vector3(0, 0, -0.5f));
+                rig.Frames(250);
+                var view = rig.View(DebugViewMode.GiOnly);
+                Log($"room with furniture, {spacing} m: " + Compare(Truth(rig, 14, 250), view, out float bias, out float error, out float black));
+                Check(error < 0.18f && black < 0.015f, "Light in a room with furniture is wrong");
+                Log($"room with furniture, {spacing} m, " + AroundChair(rig, out float edge, out float turn));
+                Check(edge < 0.15f, "The floor shows the edges of voxels");
+                Check(turn < 0.2f, "Light around furniture jumps when the camera turns");
+            }
+    });
+
     private static readonly float[] Pitches = { 18f, 25f, 32f, 40f, 50f, 65f, 85f };
 
     private static string Tilt(Rig rig, Vector3 point, float distance, DebugViewMode view, out float darkest, out float brightest)
@@ -946,11 +1046,13 @@ public static class GiLab
         PlayerSettings.colorSpace = ColorSpace.Linear;
         try
         {
-            foreach (float spacing in new[] { 1f, 1.5f })
+            foreach (float fps in new[] { 150f, 30f })
+            foreach (float spacing in new[] { 1f, 1.5f, 2f })
                 using (var rig = new Rig(2560, 1440))
                 {
                     Village(rig);
                     rig.State.ProbeSpacing = spacing;
+                    rig.Fps = fps;
                     rig.Look(new Vector3(-6, 14, -16), new Vector3(0, 0, 1));
                     rig.Frames(300);
                     double Time(Action frame, int n)
@@ -966,7 +1068,7 @@ public static class GiLab
                     int traced = (rig.Traced - before) / 200;
                     rig.Gi.Detach();
                     double without = Time(() => rig.Camera.Render(), 200);
-                    Log($"2560x1440, {spacing} m: GI adds {with - without:F2} ms per frame ({without:F2} -> {with:F2}), {rig.Gi.Scheduler.VisibleCount} probes on screen of {rig.Gi.ProbeCount}, {traced} traced per frame");
+                    Log($"2560x1440 at {fps} fps, {spacing} m: GI adds {with - without:F2} ms per frame ({without:F2} -> {with:F2}), {rig.Gi.Scheduler.VisibleCount} probes on screen of {rig.Gi.ProbeCount}, {traced} traced per frame");
                 }
             using (var rig = new Rig(1280, 720))
             {

@@ -62,7 +62,6 @@ Shader "Hidden/TSVoxelGI/Pipeline"
             StructuredBuffer<uint> _TSVGI_VoxelAlbedo;
             StructuredBuffer<uint> _TSVGI_VoxelEmission;
 
-            float4 _TSVGI_GridOriginSize;
             float4 _TSVGI_ProbeOrigin;
             float4 _TSVGI_ProbeSpacing;
             float4 _TSVGI_ProbeGridDim;
@@ -88,37 +87,6 @@ Shader "Hidden/TSVoxelGI/Pipeline"
                 // The captured buffer also holds emission. That must stay on screen.
                 float3 most = max(estimate * (1.35 * max(_TSVGI_VanillaSky.w, 1.0)), 0.04) * max(albedo, 0.02) * max(ao, 0.05);
                 return min(min(max(captured.rgb, 0.0) * occlusion, most), scene);
-            }
-
-            bool IsSolid(int3 cell)
-            {
-                if (!IsCellInBounds(cell)) return false;
-                uint flat = VoxelFlatIndex(cell);
-                return (_TSVGI_VoxelBits[flat >> 5] & (1u << (flat & 31u))) != 0u;
-            }
-
-            // Voxels are thicker than walls. A pixel at the foot of a wall can lie inside one, where
-            // no probe sees it. Move it to the nearest open side, first of all towards the camera:
-            // that side is really open, while the opposite one can be behind the wall.
-            float3 LeaveSolid(float3 pos, float3 v)
-            {
-                float size = _TSVGI_GridOriginSize.w;
-                float3 rel = (pos - _TSVGI_GridOriginSize.xyz) / size;
-                int3 cell = int3(floor(rel));
-                if (!IsSolid(cell)) return pos;
-                float3 local = rel - float3(cell);
-                float best = 1e3;
-                float3 move = 0.0;
-                [unroll]
-                for (int i = 0; i < 6; ++i)
-                {
-                    float3 axis = float3(i >> 1 == 0, i >> 1 == 1, i >> 1 == 2) * ((i & 1) ? -1.0 : 1.0);
-                    float side = dot(local, axis);
-                    float way = (i & 1) ? -side : 1.0 - side;
-                    float cost = way + 1.5 * (1.0 - dot(axis, v));
-                    if (cost < best && !IsSolid(cell + int3(axis))) { best = cost; move = axis * (way + 0.02); }
-                }
-                return pos + move * size;
             }
 
             float4 VoxelView(float3 worldPos, float3 n, float4 scene)
@@ -167,10 +135,9 @@ Shader "Hidden/TSVoxelGI/Pipeline"
                 float blend = min(fade.x, min(fade.y, fade.z));
                 if (blend <= 1e-4 && view == 0) return scene;
 
-                float confidence;
-                float3 irradiance = DDGISampleIrradiance(worldPos,
-                    LeaveSolid(worldPos + SurfaceBias(surfaceNormal, v, _TSVGI_CompositeParams.z, _TSVGI_CompositeParams.w, spacing), v),
-                    surfaceNormal, n, _TSVGI_ProbeOrigin.xyz, _TSVGI_ProbeSpacing.xyz, int3(round(_TSVGI_ScrollOffset.xyz)),
+                float confidence, slack;
+                float3 sampleAt = LeaveSolid(worldPos + SurfaceBias(surfaceNormal, v, _TSVGI_CompositeParams.z, _TSVGI_CompositeParams.w, spacing), surfaceNormal, v, slack);
+                float3 irradiance = DDGISampleIrradiance(worldPos, sampleAt, slack, surfaceNormal, n, _TSVGI_ProbeOrigin.xyz, _TSVGI_ProbeSpacing.xyz, int3(round(_TSVGI_ScrollOffset.xyz)),
                     dims, (uint)round(_TSVGI_AtlasLayout.x), _TSVGI_AtlasInvSize,
                     _TSVGI_IrradianceAtlas, _TSVGI_DistanceAtlas, sampler_TSVGI_IrradianceAtlas, _TSVGI_ProbeStates, confidence);
                 blend *= confidence;
@@ -231,7 +198,6 @@ Shader "Hidden/TSVoxelGI/Pipeline"
             RWStructuredBuffer<uint> _TSVGI_EmissionCandidatesUAV : register(u2);
             RWStructuredBuffer<uint> _TSVGI_ProbeMasksUAV : register(u3);
 
-            float4 _TSVGI_GridOriginSize;
             float4 _TSVGI_ProbeOrigin;
             float4 _TSVGI_ProbeSpacing;
             float4 _TSVGI_ProbeGridDim;
@@ -295,8 +261,9 @@ Shader "Hidden/TSVoxelGI/Pipeline"
                 uint random = Hash(uint3(uint2(i.pos.xy), (uint)_TSVGI_FeedbackParams.z));
 
                 // Probe cells are much larger than pixels. A few samples cover them all.
+                float slack;
                 if ((random & 7u) == 0u)
-                    MarkProbes(worldPos + SurfaceBias(surfaceNormal, v, _TSVGI_CompositeParams.z, _TSVGI_CompositeParams.w, _TSVGI_ProbeSpacing.x));
+                    MarkProbes(LeaveSolid(worldPos + SurfaceBias(surfaceNormal, v, _TSVGI_CompositeParams.z, _TSVGI_CompositeParams.w, _TSVGI_ProbeSpacing.x), surfaceNormal, v, slack));
 
                 uint flat;
                 if (_TSVGI_FeedbackParams.w < 0.5 || !FindSolidCell(worldPos, surfaceNormal, flat)) return 0;
