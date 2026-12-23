@@ -123,6 +123,8 @@ namespace TSVoxelGI
         public int ProbeCount => _probes;
         public int Radius => _radius;
         public int LastBatch { get; private set; }
+        /// <summary>Metres to what the middle of the screen showed a few frames ago. Null: only sky, or not known yet.</summary>
+        public float? SeenDistance { get; private set; }
         public Vector3 ProbeOrigin => _origin;
         public Vector3Int ProbeGrid => new Vector3Int(_gridX, _gridY, _gridZ);
         public RenderTexture IrradianceAtlas => _irradiance;
@@ -150,8 +152,8 @@ namespace TSVoxelGI
                 Volume = new VoxelVolume(voxelShader, _material);
                 _active = new ComputeBuffer(ProbeScheduler.MaxBatch, 16);
                 _rays = new ComputeBuffer(ProbeScheduler.MaxBatch * RayStride, 16);
-                _masks = new ComputeBuffer(ProbeScheduler.MaskWords * 3, sizeof(uint));
-                _masks.SetData(new uint[ProbeScheduler.MaskWords * 3]);
+                _masks = new ComputeBuffer(ProbeScheduler.MaskWords * 3 + 2, sizeof(uint));
+                _masks.SetData(new uint[ProbeScheduler.MaskWords * 3 + 2]);
                 _rotations = new ComputeBuffer(ProbeScheduler.Rotations, 16);
                 _rotations.SetData(ProbeScheduler.BuildRotations());
                 SelectGrid(state.ProbeSpacing, state.GiRadius);
@@ -435,13 +437,17 @@ namespace TSVoxelGI
             _requestTime = _classifiedAt;
             AsyncGPUReadback.Request(_masks, _onMasks);
             _masks.SetData(_noProbes, 0, 0, ProbeScheduler.MaskWords);
+            _masks.SetData(_noProbes, 0, ProbeScheduler.MaskWords * 3, 2);
         }
 
         private void OnMasks(AsyncGPUReadbackRequest request)
         {
             _maskPending = false;
-            if (_disposed || request.hasError || _requestProbes != _probes || _resetProbes) return;
+            if (_disposed || request.hasError) return;
             NativeArray<uint> masks = request.GetData<uint>();
+            uint seen = masks[ProbeScheduler.MaskWords * 3];
+            SeenDistance = seen > 0u ? masks[ProbeScheduler.MaskWords * 3 + 1] * 0.01f / seen : (float?)null;
+            if (_requestProbes != _probes || _resetProbes) return;
             _scheduler.SetVisible(masks);
             if (_readEpoch == _requestEpoch) return;
             _readEpoch = _requestEpoch;
@@ -655,6 +661,7 @@ namespace TSVoxelGI
                 _camera.RemoveCommandBuffer(CameraEvent.AfterImageEffectsOpaque, _viewCmd);
             }
             _camera = null;
+            SeenDistance = null;
             _captureCmd.Clear();
             _compositeCmd.Clear();
             _viewCmd.Clear();

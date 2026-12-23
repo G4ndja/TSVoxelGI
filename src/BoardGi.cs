@@ -1,7 +1,5 @@
 using System;
 using System.IO;
-using Bouncyrock.Physics;
-using Unity.Physics;
 using UnityEngine;
 
 namespace TSVoxelGI
@@ -10,7 +8,6 @@ namespace TSVoxelGI
     internal sealed class BoardGi : IDisposable
     {
         private const string BundleResource = "TSVoxelGI.Shader";
-        private readonly CollisionFilter _surfaces = BouncePhysicsLayers.GetQueryFilterByLayerNames("Tile", "Props", "Board Mat");
 
         private readonly GiState _state;
         private readonly GiRenderer _renderer;
@@ -96,30 +93,19 @@ namespace TSVoxelGI
         private Vector3 FocusPoint(Camera camera)
         {
             Transform eye = camera.transform;
-            if (!PhotoModeBoardTool.IsEnabled && CameraController.GetCurrentMode() is RootTargetCameraMode)
+            // Photo mode keeps this camera too, until the player chooses another one there.
+            if (CameraController.GetCurrentMode() is RootTargetCameraMode)
             {
                 _freeFocus = null;
                 return GiMath.Focus(eye.position, CameraController.ControllerPosition);
             }
-            // Free cameras have no pivot. Take the surface in the middle of the screen.
-            Vector3 target = eye.position + eye.forward * LookAhead(eye);
-            Vector3 way = target - eye.position;
-            way.y = 0f;
-            if (way.magnitude > 24f) target -= way * (1f - 24f / way.magnitude);
-            Vector3 focus = GiMath.Focus(eye.position, target);
+            // Free cameras have no pivot. Take what they show in the middle of the screen.
+            Vector3 focus = GiMath.FreeFocus(eye.position, eye.forward, _renderer.SeenDistance ?? 12f);
             // Glancing over a table edge must not throw the probe grid back and forth.
             if (_freeFocus is Vector3 last && Vector3.Distance(last, focus) < 25f)
                 focus = Vector3.Lerp(last, focus, 1f - Mathf.Exp(-4f * Time.unscaledDeltaTime));
             _freeFocus = focus;
             return focus;
-        }
-
-        private float LookAhead(Transform eye)
-        {
-            const float Reach = 80f, Nothing = 12f;
-            if (!PhysicsEngine.TryGetDefaultEngine(out PhysicsEngine engine) || !engine.PhysicsWorld.IsCreated) return Nothing;
-            var ray = new RaycastInput { Start = eye.position, End = eye.position + eye.forward * Reach, Filter = _surfaces };
-            return engine.PhysicsWorld.CastRay(ray, out Unity.Physics.RaycastHit hit) ? hit.Fraction * Reach : Nothing;
         }
 
         public void Restart()

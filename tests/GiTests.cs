@@ -96,6 +96,7 @@ internal sealed class Rig : IDisposable
     public readonly List<GiPointLight> Lamps = new List<GiPointLight>();
     private readonly List<GameObject> _lights = new List<GameObject>();
     public Vector3 Focus;
+    public bool Free;       // a camera without a pivot, like the free camera of photo mode
     public double Now = 100.0;
     public float Fps = 60f;
     public bool GeometryChanged = true;
@@ -194,6 +195,7 @@ internal sealed class Rig : IDisposable
         for (int i = 0; i < count; ++i)
         {
             Now += 1.0 / Fps;
+            if (Free) Focus = GiMath.FreeFocus(Camera.transform.position, Camera.transform.forward, Gi.SeenDistance ?? 12f);
             Gi.Update(State, new GiFrame { Camera = Camera, Focus = Focus, Source = Board, GeometryChanged = GeometryChanged }, (float)Now);
             GeometryChanged = false;
             Gi.Lights.Begin();
@@ -914,6 +916,27 @@ public static class GiTests
                 float light = Gi(rig, gap), right = new Reference(rig).Irradiance(gap, Vector3.up, 3000);
                 Log($"gap above a cupboard, spacing {spacing}: {light:F4}, should be {right:F4}, sky 0.4");
                 Check(light < right + 0.02f, "The sky shines through the roof");
+            }
+        }
+
+        // The free camera of photo mode has no pivot, and an upper floor is cut away above the room.
+        using (var rig = CutAwayRoom())
+        {
+            rig.Board.Box(new Vector3(-6.5f, 9, -12.5f), new Vector3(6.5f, 9.5f, 12.5f), Gray, cutAway: true);
+            var floor = new Vector3(0, 0.5f, 6);
+            rig.Look(Orbit(floor, 24f, 55f), floor);
+            rig.Frames(200);
+            float pivot = Gi(rig, floor);
+            foreach (var (name, distance, pitch, fov) in new[] { ("close", 8f, 40f, 40f), ("high", 24f, 55f, 32f), ("very high", 45f, 80f, 20f), ("map", 300f, 89.9f, 4f) })
+            {
+                rig.Camera.fieldOfView = fov;
+                rig.Camera.farClipPlane = 500f;
+                rig.Look(Orbit(floor, distance, pitch), floor);
+                rig.Free = true;
+                rig.Frames(200);
+                float light = Gi(rig, floor);
+                Log($"free camera, {name}: sees {rig.Gi.SeenDistance:F1} of {distance} m, floor {light:F4}, with a pivot {pivot:F4}");
+                Check(Mathf.Abs(light / pivot - 1f) < 0.1f, "A free camera changes the light");
             }
         }
         using (var rig = new Rig())

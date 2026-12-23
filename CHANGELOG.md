@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.6.4
+
+### English
+
+- Photo mode looks the same as the normal view. Before, floors under a cut-away roof lost their light there. The free camera and the map view work too.
+
+### Русский
+
+- В фоторежиме картинка теперь такая же, как в обычном виде. Раньше пол под срезанной крышей терял там свет. Свободная камера и вид карты сверху тоже работают.
+
 ## v0.6.3
 
 ### English

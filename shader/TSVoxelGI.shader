@@ -250,15 +250,23 @@ Shader "Hidden/TSVoxelGI/Pipeline"
                 float2 uv = saturate(i.uv + _TSVGI_FeedbackParams.xy);
                 float raw = SampleRawDepth(uv);
                 if (IsSkyDepth(raw)) return 0;
+                float3 worldPos = ReconstructWorldPos(uv, raw);
+                uint random = Hash(uint3(uint2(i.pos.xy), (uint)_TSVGI_FeedbackParams.z));
+
+                // How far away is what the camera looks at? Roofs that the game cuts away are not in the way here.
+                if (all(abs(uv - 0.5) < 0.08) && (random & 24u) == 0u)
+                {
+                    InterlockedAdd(_TSVGI_ProbeMasksUAV[TSVGI_MASK_WORDS * 3u], 1u);
+                    InterlockedAdd(_TSVGI_ProbeMasksUAV[TSVGI_MASK_WORDS * 3u + 1u], (uint)(min(length(worldPos - _WorldSpaceCameraPos), 2000.0) * 100.0));
+                }
+
                 float3 n = tex2D(_CameraGBufferTexture2, uv).rgb * 2.0 - 1.0;
                 float nLength = length(n);
                 if (nLength < 1e-4) return 0;
                 n *= rcp(nLength);
 
-                float3 worldPos = ReconstructWorldPos(uv, raw);
                 float3 v = normalize(_WorldSpaceCameraPos - worldPos);
                 float3 surfaceNormal = ReconstructSurfaceNormal(uv, raw, worldPos, v, n);
-                uint random = Hash(uint3(uint2(i.pos.xy), (uint)_TSVGI_FeedbackParams.z));
 
                 // Probe cells are much larger than pixels. A few samples cover them all.
                 float slack;

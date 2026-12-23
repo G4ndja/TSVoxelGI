@@ -23,7 +23,8 @@
 #define TSVGI_CLUSTER_Z 32
 #define TSVGI_CLUSTER_MAX_LIGHTS 64
 
-// Probe masks live in one buffer: visible, near geometry, needs a trace.
+// Probe masks live in one buffer: visible, near geometry, needs a trace. Two more words at the end
+// count and add up the distances in the middle of the screen, in centimetres.
 #define TSVGI_MASK_WORDS 2816
 
 #define TSVGI_IRR_GAMMA 5.0

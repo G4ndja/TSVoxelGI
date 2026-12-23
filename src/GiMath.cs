@@ -33,6 +33,16 @@ namespace TSVoxelGI
             return length <= 14f ? target : target - way * (1f - Mathf.Max(14f / length, 0.7f));
         }
 
+        /// <summary>The same for a camera without a target, from the distance to what it shows.</summary>
+        public static Vector3 FreeFocus(Vector3 eye, Vector3 forward, float distance)
+        {
+            Vector3 way = forward * distance;
+            float flat = Mathf.Sqrt(way.x * way.x + way.z * way.z);
+            // With a level view, far hills must not pull the light away from what is close.
+            if (flat > 24f) way = new Vector3(way.x * 24f / flat, way.y, way.z * 24f / flat);
+            return Focus(eye, eye + way);
+        }
+
         public static int Mod(int x, int m)
         {
             int r = x % m;
