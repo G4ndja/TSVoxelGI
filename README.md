@@ -48,7 +48,7 @@ Install the mod with **Gale** or **r2modman**. Only you need it.
 
 ### Good to know
 
-- Needs DirectX 11 and a graphics card with some headroom.
+- Needs DirectX 11 and a graphics card with some headroom. Tested only on an RTX 4070 SUPER so far. Please [report](https://github.com/G4ndja/TSVoxelGI/issues) problems on other cards.
 - Light is calculated around the place you look at, up to 32 metres away.
 - **Spacing** under **Quality** sets how fine the light is. 1 m is the finest and shows soft shadows under furniture. 2 m reaches 40 metres and suits graphics cards with little memory.
 
@@ -79,7 +79,7 @@ Install the mod with **Gale** or **r2modman**. Only you need it.
 
 ### Полезно знать
 
-- Нужны DirectX 11 и видеокарта с запасом.
+- Нужны DirectX 11 и видеокарта с запасом. Пока мод проверен только на RTX 4070 SUPER. О проблемах на других картах [пишите](https://github.com/G4ndja/TSVoxelGI/issues).
 - Свет рассчитывается вокруг места, на которое вы смотрите, на расстоянии до 32 метров.
 - **Шаг проб** в разделе **Качество** задаёт детальность света. 1 м самый точный и показывает мягкие тени под мебелью. 2 м достаёт до 40 метров и подходит видеокартам с малым объёмом памяти.
 

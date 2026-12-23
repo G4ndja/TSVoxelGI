@@ -1,0 +1,25 @@
+[config]
+schemaVersion = "0.0.1"
+
+[package]
+namespace = "TSModding"
+name = "TSVoxelGI"
+versionNumber = "0.6.5"
+description = "Vibecoded bounced light for TaleSpire. Torches, the sun and the sky light the surfaces around them, and closed rooms get dark. Runs only on your screen. Needs DirectX 11. EN/RU UI."
+websiteUrl = "https://github.com/G4ndja/TSVoxelGI"
+containsNsfwContent = false
+
+[package.dependencies]
+bbepisTaleSpire-BepInExPack = "5.4.22"
+
+[build]
+icon = "./package/icon.png"
+readme = "./README.md"
+outdir = "./dist"
+
+[publish]
+repository = "https://thunderstore.io"
+communities = ["talespire"]
+
+[publish.categories]
+talespire = ["effects", "client-side"]

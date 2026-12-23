@@ -1,58 +1,32 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
-  <defs>
-    <radialGradient id="bg" cx="50%" cy="46%" r="62%">
-      <stop offset="0%" stop-color="#223147"/>
-      <stop offset="100%" stop-color="#131923"/>
-    </radialGradient>
-    <radialGradient id="glow" cx="50%" cy="50%" r="50%">
-      <stop offset="0%" stop-color="#ffb85c" stop-opacity="0.95"/>
-      <stop offset="45%" stop-color="#ff8c3a" stop-opacity="0.45"/>
-      <stop offset="100%" stop-color="#ff8c3a" stop-opacity="0"/>
-    </radialGradient>
-    <linearGradient id="topFace" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#7ec8ff"/>
-      <stop offset="100%" stop-color="#3c7cb8"/>
-    </linearGradient>
-    <linearGradient id="leftFace" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#2a405c"/>
-      <stop offset="100%" stop-color="#192536"/>
-    </linearGradient>
-    <linearGradient id="rightFace" x1="0%" y1="0%" x2="0%" y2="100%">
-      <stop offset="0%" stop-color="#f2a65a"/>
-      <stop offset="100%" stop-color="#8c4a26"/>
-    </linearGradient>
-  </defs>
-
-  <rect x="6" y="6" width="244" height="244" rx="44" fill="url(#bg)" stroke="#354b68" stroke-width="5"/>
-
-  <!-- Subtle probe grid dots -->
-  <g fill="#6ba6db" fill-opacity="0.45">
-    <circle cx="54" cy="64" r="4"/>
-    <circle cx="202" cy="64" r="4"/>
-    <circle cx="54" cy="194" r="4"/>
-    <circle cx="202" cy="194" r="4"/>
-    <circle cx="128" cy="40" r="4.5"/>
-    <circle cx="128" cy="216" r="4.5"/>
-  </g>
-
-  <!-- Indirect bounce aura -->
-  <circle cx="144" cy="138" r="76" fill="url(#glow)"/>
-
-  <!-- Isometric voxel cube -->
-  <polygon points="128,62 190,96 128,130 66,96" fill="url(#topFace)" stroke="#a8dcff" stroke-width="2.5" stroke-linejoin="round"/>
-  <polygon points="66,96 128,130 128,198 66,164" fill="url(#leftFace)" stroke="#4c6b90" stroke-width="2.5" stroke-linejoin="round"/>
-  <polygon points="190,96 128,130 128,198 190,164" fill="url(#rightFace)" stroke="#ffd099" stroke-width="2.5" stroke-linejoin="round"/>
-
-  <!-- Voxel subdivision grid lines -->
-  <g stroke="#ffffff" stroke-opacity="0.28" stroke-width="1.8">
-    <line x1="97" y1="79" x2="159" y2="113"/>
-    <line x1="159" y1="79" x2="97" y2="113"/>
-    <line x1="97" y1="113" x2="97" y2="181"/>
-    <line x1="66" y1="130" x2="128" y2="164"/>
-    <line x1="159" y1="113" x2="159" y2="181"/>
-    <line x1="190" y1="130" x2="128" y2="164"/>
-  </g>
-
-  <!-- Central radiant GI probe orb -->
-  <circle cx="128" cy="130" r="14" fill="#fff5df" stroke="#ff9d47" stroke-width="3.5"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+<defs>
+<linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#19354d"/><stop offset="1" stop-color="#0b1622"/></linearGradient>
+<linearGradient id="top" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#f4faff"/><stop offset="1" stop-color="#cfe6f6"/></linearGradient>
+<linearGradient id="left" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#a9cde6"/><stop offset="1" stop-color="#7fabca"/></linearGradient>
+<linearGradient id="right" x1="1" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#6b97b8"/><stop offset="1" stop-color="#4b7596"/></linearGradient>
+<radialGradient id="orb" cx=".38" cy=".34" r=".75"><stop offset="0" stop-color="#fffbe8"/><stop offset=".35" stop-color="#ffdf94"/><stop offset="1" stop-color="#f39c38"/></radialGradient>
+<radialGradient id="halo"><stop offset="0" stop-color="#ffb24d" stop-opacity=".75"/><stop offset="1" stop-color="#f39c38" stop-opacity="0"/></radialGradient>
+<radialGradient id="in" gradientUnits="userSpaceOnUse" cx="128" cy="140" r="74"><stop offset="0" stop-color="#ffe9ad"/><stop offset=".5" stop-color="#ffab3e"/><stop offset="1" stop-color="#c9601b"/></radialGradient></defs>
+<rect width="256" height="256" fill="url(#bg)"/>
+<circle cx="128" cy="128" r="118" fill="url(#halo)" opacity=".55"/>
+<polygon points="128.0,128.0 31.0,72.0 128.0,16.0 225.0,72.0" fill="url(#top)" stroke="#07131f" stroke-linejoin="round" stroke-width="7"/>
+<polygon points="128.0,128.0 31.0,72.0 31.0,184.0 128.0,240.0" fill="url(#left)" stroke="#07131f" stroke-linejoin="round" stroke-width="7"/>
+<polygon points="128.0,128.0 225.0,72.0 225.0,184.0 128.0,240.0" fill="url(#right)" stroke="#07131f" stroke-linejoin="round" stroke-width="7"/>
+<path d="M95.7 109.3 L192.7 53.3" stroke="#07131f" stroke-width="3.5" opacity=".55"/>
+<path d="M160.3 109.3 L63.3 53.3" stroke="#07131f" stroke-width="3.5" opacity=".55"/>
+<path d="M95.7 109.3 L95.7 221.3" stroke="#07131f" stroke-width="3.5" opacity=".55"/>
+<path d="M128.0 165.3 L31.0 109.3" stroke="#07131f" stroke-width="3.5" opacity=".55"/>
+<path d="M160.3 109.3 L160.3 221.3" stroke="#07131f" stroke-width="3.5" opacity=".55"/>
+<path d="M128.0 165.3 L225.0 109.3" stroke="#07131f" stroke-width="3.5" opacity=".55"/>
+<path d="M63.3 90.7 L160.3 34.7" stroke="#07131f" stroke-width="3.5" opacity=".55"/>
+<path d="M192.7 90.7 L95.7 34.7" stroke="#07131f" stroke-width="3.5" opacity=".55"/>
+<path d="M63.3 90.7 L63.3 202.7" stroke="#07131f" stroke-width="3.5" opacity=".55"/>
+<path d="M128.0 202.7 L31.0 146.7" stroke="#07131f" stroke-width="3.5" opacity=".55"/>
+<path d="M192.7 90.7 L192.7 202.7" stroke="#07131f" stroke-width="3.5" opacity=".55"/>
+<path d="M128.0 202.7 L225.0 146.7" stroke="#07131f" stroke-width="3.5" opacity=".55"/>
+<polygon points="128.0,128.0 67.9,162.7 67.9,93.3 128.0,58.6" fill="url(#in)" stroke="#07131f" stroke-linejoin="round" stroke-width="7"/>
+<polygon points="128.0,128.0 188.1,162.7 188.1,93.3 128.0,58.6" fill="url(#in)" stroke="#07131f" stroke-linejoin="round" stroke-width="7"/>
+<polygon points="128.0,128.0 188.1,162.7 188.1,93.3 128.0,58.6" fill="#5a1f05" opacity=".22"/>
+<polygon points="128.0,128.0 188.1,162.7 128.0,197.4 67.9,162.7" fill="#ffd37c" stroke="#07131f" stroke-linejoin="round" stroke-width="7"/>
+<circle cx="128" cy="148" r="21" fill="url(#orb)" stroke="#07131f" stroke-width="5.5"/>
 </svg>
