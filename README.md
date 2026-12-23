@@ -17,9 +17,9 @@ Light in TaleSpire stops at the first surface it hits. With TSVoxelGI it bounces
 ### Controls
 
 - **F8** or the **Voxel GI** button on the right side opens the menu. **Esc** closes it. Change the key in the config editor of your mod manager.
-- Hold **Hold: Before** to see the picture without the mod. Right-click a slider to reset it.
+- Keep **Hold: Before** pressed to see the picture without the mod.
+- A double click on a slider resets it. The mouse wheel moves it by one step, and with **Shift** it moves slowly.
 - **Indoor Darkness** sets how dark rooms without lamps get. Lower it if you cannot see the board.
-- **Check for flicker** watches the board for 10 seconds and saves a report with pictures. Do not move the camera.
 
 ### Installation
 
@@ -28,7 +28,7 @@ Import the ZIP as a local mod in **Gale** or **r2modman**. Only you need it.
 ### Good to know
 
 - Needs DirectX 11 and a graphics card with some headroom.
-- **Spacing** in the **Adv** section sets how fine the light is. 1.0 is the finest and shows soft shadows under furniture. 2.0 reaches 40 metres instead of 32 and suits graphics cards with little memory.
+- **Spacing** under **Quality** sets how fine the light is. 1.0 is the finest and shows soft shadows under furniture. 2.0 reaches 40 metres instead of 32 and suits graphics cards with little memory.
 - Light is calculated around the place you look at, up to 32 or 40 metres away.
 - Up to version 0.5.1 the mod was called TSVoxelGIprototipe. Remove that copy: both together would light the board twice, so the new one does not start next to it.
 
@@ -49,9 +49,9 @@ Import the ZIP as a local mod in **Gale** or **r2modman**. Only you need it.
 ### Управление
 
 - **F8** или кнопка **Воксельный GI** справа открывает меню. **Esc** закрывает его. Сменить клавишу можно в редакторе настроек менеджера модов.
-- Удерживайте **Удерж.: До**, чтобы увидеть картинку без мода. ПКМ по ползунку возвращает исходное значение.
+- Удерживайте **Держать: до**, чтобы увидеть картинку без мода.
+- Двойной щелчок по ползунку возвращает исходное значение. Колесо мыши двигает его на один шаг, а с **Shift** он идёт медленно.
 - **Темнота помещений** задаёт, насколько темно в комнатах без ламп. Уменьшите её, если доску плохо видно.
-- **Проверить мерцание** 10 секунд следит за доской и сохраняет отчёт с картинками. Камеру в это время не двигайте.
 
 ### Установка
 
@@ -60,7 +60,7 @@ Import the ZIP as a local mod in **Gale** or **r2modman**. Only you need it.
 ### Полезно знать
 
 - Нужны DirectX 11 и видеокарта с запасом.
-- **Шаг проб** в разделе **Доп** задаёт детальность света. 1.0 самый точный и показывает мягкие тени под мебелью. 2.0 достаёт до 40 метров вместо 32 и подходит видеокартам с малым объёмом памяти.
+- **Шаг проб** в разделе **Качество** задаёт детальность света. 1.0 самый точный и показывает мягкие тени под мебелью. 2.0 достаёт до 40 метров вместо 32 и подходит видеокартам с малым объёмом памяти.
 - Свет рассчитывается вокруг места, на которое вы смотрите, на расстоянии до 32 или 40 метров.
 - До версии 0.5.1 мод назывался TSVoxelGIprototipe. Удалите ту копию: вместе они осветили бы доску дважды, поэтому рядом с ней новая версия не запускается.
 

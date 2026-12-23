@@ -19,7 +19,8 @@ $Stamp = "$Bundle.sha256"
 $Shaders = 'TSVoxelGICommon.hlsl', 'TSVoxelGIScreen.hlsl', 'TSVoxelGIRaster.hlsl', 'TSVoxelGI.shader',
     'TSVoxelGIVoxel.compute', 'TSVoxelGIDDGI.compute'
 # The renderer without the parts that need the game. Tests run exactly this code.
-$Core = 'GiMath.cs', 'GiUtil.cs', 'GiState.cs', 'ProbeScheduler.cs', 'LightScene.cs', 'VoxelVolume.cs', 'GiRenderer.cs'
+$Core = 'GiMath.cs', 'GiUtil.cs', 'GiState.cs', 'ProbeScheduler.cs', 'LightScene.cs', 'VoxelVolume.cs', 'GiRenderer.cs',
+    'TsUi.cs', 'GiWindow.cs'
 
 # 1. One version everywhere
 $Manifest = Get-Content -LiteralPath $ManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -63,7 +64,7 @@ if ($Stale -or !$SkipTests) {
     [IO.File]::WriteAllText("$Lab\ProjectSettings\ProjectVersion.txt", "m_EditorVersion: $(Split-Path (Split-Path (Split-Path $Unity)) -Leaf)")
     foreach ($name in $Shaders) { Copy-Item -LiteralPath (Join-Path $Root "shader\$name") -Destination "$Lab\Assets" -Force }
     foreach ($name in $Core) { Copy-Item -LiteralPath (Join-Path $Root "src\$name") -Destination "$Lab\Assets\Editor" -Force }
-    Copy-Item -LiteralPath (Join-Path $Root 'shader\BuildVoxelGiShader.cs'), (Join-Path $Root 'tests\GiTests.cs') -Destination "$Lab\Assets\Editor" -Force
+    Copy-Item -LiteralPath (Join-Path $Root 'shader\BuildVoxelGiShader.cs'), (Join-Path $Root 'tests\GiTests.cs'), (Join-Path $Root 'tests\UiTests.cs') -Destination "$Lab\Assets\Editor" -Force
 
     $Log = Join-Path $Lab 'tests.log'
     Write-Host 'Building shaders and running GPU tests (about a minute)...' -ForegroundColor Yellow

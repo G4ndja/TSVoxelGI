@@ -15,7 +15,7 @@ namespace TSVoxelGI
     {
         public const string PluginGuid = "com.g4ndja.talespire.voxelgi";
         public const string PluginName = "TSVoxelGI";
-        public const string PluginVersion = "0.6.4";
+        public const string PluginVersion = "0.6.5";
         private const string OldGuid = "com.g4ndja.tsvoxelgiprototipe";
 
         private const float SaveDelay = 0.4f;
@@ -29,6 +29,7 @@ namespace TSVoxelGI
         private float _disposeAt, _saveAt = -1f;
         private GiWindow _window;
         private DockButtonHost _dockButton;
+        private MenuEscapeGuard _escapeGuard;
         private LoginModBadge _loginBadge;
 
         private void Awake()
@@ -44,7 +45,8 @@ namespace TSVoxelGI
             Config.Save();
             Config.SettingChanged += OnSettingChanged;
 
-            _window = new GiWindow(_state, SaveState, () => _gi?.Restart(), () => _gi?.Measure());
+            _window = new GiWindow(_state, SaveState, () => _gi?.Restart());
+            _escapeGuard = new MenuEscapeGuard(() => _window.IsOpen, Logger);
             _dockButton = new DockButtonHost(ToggleWindow, () => _state.Russian, Logger);
             useGUILayout = false;
             Logger.LogInfo($"{PluginName} v{PluginVersion} initialized (hotkey: {_toggleKey.Value}).");
@@ -66,15 +68,9 @@ namespace TSVoxelGI
             Float("GI", "SunBounce", "Bounced sunlight.", 0f, 3f, () => _state.SunBounce, v => _state.SunBounce = v);
             Float("GI", "TorchBounce", "Bounced light of torches and other lamps.", 0f, 5f, () => _state.TorchBounce, v => _state.TorchBounce = v);
             Float("GI", "MultiBounce", "Strength of the second and later bounces.", 0f, 1f, () => _state.MultiBounce, v => _state.MultiBounce = v);
-            Float("Probes", "Stability", "Higher is steadier, lower follows changes faster.", 0.6f, 0.97f, () => _state.Stability, v => _state.Stability = v);
-            Float("Probes", "NormalBias", "Distance from a surface to its light sample, in metres.", 0.05f, 1f, () => _state.NormalBias, v => _state.NormalBias = v);
-            Float("Probes", "ViewBias", "The same towards the camera, in metres.", 0f, 0.8f, () => _state.ViewBias, v => _state.ViewBias = v);
-            Float("Probes", "Spacing", "Distance between probes in metres: 1, 1.5 or 2.", 1f, 2f, () => _state.ProbeSpacing, v => _state.ProbeSpacing = Mathf.Round(v * 2f) / 2f);
-            Int("Probes", "Radius", "Lit distance around the camera pivot in metres.", 16, 40, () => _state.GiRadius, v => _state.GiRadius = v);
+            Float("Probes", "Spacing", "Distance between probes in metres: 1, 1.5 or 2. The last two reach 40 m instead of 32.", 1f, 2f, () => _state.ProbeSpacing, _state.SetSpacing);
             Int("Probes", "ProbesPerFrame", "Upper limit of probes traced per frame.", 64, 768, () => _state.ProbesPerFrame, v => _state.ProbesPerFrame = v);
             Int("Probes", "RaysPerProbe", "Rays per traced probe.", 16, 64, () => _state.RaysPerProbe, v => _state.RaysPerProbe = v);
-            Bool("Probes", "Relocation", "Move probes out of walls.", () => _state.ProbeRelocation, v => _state.ProbeRelocation = v);
-            Bool("Probes", "ScreenColors", "Refine surface colors and glow from what the camera sees.", () => _state.ScreenColors, v => _state.ScreenColors = v);
         }
 
         private void Float(string section, string key, string text, float min, float max, Func<float> get, Action<float> set) =>
@@ -107,8 +103,7 @@ namespace TSVoxelGI
                 _state.Russian = old.Bind("General", "Language", "EN").Value == "RU";
                 _state.WindowX = old.Bind("UI", "WindowX", -1f).Value;
                 _state.WindowY = old.Bind("UI", "WindowY", -1f).Value;
-                _state.ProbeSpacing = Mathf.Clamp(old.Bind("DDGI", "ProbeSpacing", _state.ProbeSpacing).Value, 1f, 2f);
-                _state.GiRadius = Mathf.Clamp(old.Bind("DDGI", "GiRadius", _state.GiRadius).Value, 16, 40);
+                _state.SetSpacing(old.Bind("DDGI", "ProbeSpacing", _state.ProbeSpacing).Value);
                 _writeConfig();
                 Logger.LogInfo("Took over the window and probe settings of TSVoxelGIprototipe.");
             }
@@ -199,7 +194,7 @@ namespace TSVoxelGI
 
         private void OnApplicationFocus(bool focused)
         {
-            if (!focused) _state.HoldBefore = false;
+            if (!focused) _window?.Release();
         }
 
         private void OnDisable()
@@ -215,6 +210,7 @@ namespace TSVoxelGI
             Config.SettingChanged -= OnSettingChanged;
             if (_saveAt >= 0f) Config.Save();
             _dockButton?.Dispose();
+            _escapeGuard?.Dispose();
             _window?.Dispose();
             StopGi();
             _loginBadge?.Dispose();

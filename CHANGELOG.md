@@ -1,5 +1,25 @@
 # Changelog
 
+## v0.6.5
+
+### English
+
+- New window. Buttons travel when you press them, sliders are twice as long and stop lightly at their default.
+- A double click, a right click or the arrow resets a slider. The mouse wheel moves it by one step, Shift makes dragging slower.
+- Debug views and quality settings moved into two folds at the bottom.
+- Fewer settings: the light radius now follows from the probe spacing, and the flicker check is gone.
+- Esc closes the window without opening the game menu.
+- The window grows with the screen, so it stays readable in 4K.
+
+### Русский
+
+- Новое окно. Кнопки проседают при нажатии, ползунки стали вдвое длиннее и слегка цепляются за стандартное значение.
+- Двойной щелчок, правая кнопка или стрелка возвращают ползунок на место. Колесо мыши двигает его на один шаг, с Shift он идёт медленнее.
+- Отладочные виды и настройки качества убраны в два раскрывающихся раздела внизу.
+- Меньше настроек: радиус света теперь зависит от шага проб, а проверки мерцания больше нет.
+- Esc закрывает окно и не открывает меню игры.
+- Окно растёт вместе с экраном, поэтому читается и в 4K.
+
 ## v0.6.4
 
 ### English

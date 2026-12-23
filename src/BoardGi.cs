@@ -13,7 +13,6 @@ namespace TSVoxelGI
         private readonly GiRenderer _renderer;
         private readonly BoardGeometry _geometry;
         private readonly BoardLights _lights;
-        private readonly StabilityMeter _meter;
         private readonly AssetBundle _bundle;
         private Camera _camera;
         private Vector3? _freeFocus;
@@ -29,9 +28,7 @@ namespace TSVoxelGI
                     _bundle.LoadAsset<ComputeShader>("Assets/TSVoxelGIDDGI.compute"), state, warn);
                 _geometry = new BoardGeometry(warn);
                 _lights = new BoardLights(_renderer.Lights, warn);
-                _meter = new StabilityMeter(_renderer, state, info);
                 Camera.onPreRender += PreRender;
-                Camera.onPostRender += PostRender;
                 info($"GI started: {_renderer.ProbeGrid.x}x{_renderer.ProbeGrid.y}x{_renderer.ProbeGrid.z} probes, radius {_renderer.Radius} m.");
             }
             catch
@@ -84,11 +81,6 @@ namespace TSVoxelGI
             _renderer.Render(_state, Time.unscaledTimeAsDouble);
         }
 
-        private void PostRender(Camera camera)
-        {
-            if (camera == _camera) _meter.AfterRender(camera);
-        }
-
         /// <summary>The place the player looks at. Probes are laid out around it.</summary>
         private Vector3 FocusPoint(Camera camera)
         {
@@ -114,8 +106,6 @@ namespace TSVoxelGI
             _lights.BoardChanged();
         }
 
-        public void Measure() => _meter.Start();
-
         public void Detach()
         {
             _camera = null;
@@ -125,8 +115,6 @@ namespace TSVoxelGI
         public void Dispose()
         {
             Camera.onPreRender -= PreRender;
-            Camera.onPostRender -= PostRender;
-            _meter?.Dispose();
             _renderer?.Dispose();
             _geometry?.Dispose();
             if (_bundle != null) _bundle.Unload(true);

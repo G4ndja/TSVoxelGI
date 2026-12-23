@@ -1,64 +1,58 @@
 using System;
 using UnityEngine;
-using Object = UnityEngine.Object;
 
 namespace TSVoxelGI
 {
-    /// <summary>
-    /// Compact dark-slate bilingual (EN / RU) settings window for the Voxel-DDGI prototype.
-    /// Matches the TaleSpire mod suite palette, supports Esc close, RMB slider reset, and click-through blocking.
-    /// </summary>
+    /// <summary>The settings window. What a player needs is always visible, the rest is in two folds.</summary>
     internal sealed class GiWindow : IDisposable
     {
         private const int WindowId = 849216;
-        private const float WinWidth = 328f;
-        private const float DefaultHeight = 520f;
-        private const int SliderSlotCount = 9;
-        private const string WindowTitle = "TSVoxelGI v" + GiPlugin.PluginVersion;
-        private static readonly string[] RadiusStepLabels = { "16m", "20m", "24m", "28m", "32m", "36m", "40m" };
+        private const int Width = 344, Margin = 16;
+
+        // Ids of the controls in TsUi
+        private const int IdLanguage = 0, IdClose = 1, IdEnabled = 2, IdHold = 3, IdReset = 4, IdMove = 5, IdSliders = 10,
+            IdQuality = 20, IdSpacing = 21, IdProbes = 22, IdRays = 23, IdDebug = 30, IdView = 31, IdRebuild = 32;
+
+        private enum Fold { None, Quality, Debug }
+
+        private static readonly DebugViewMode[] Views =
+            { DebugViewMode.Final, DebugViewMode.GiOnly, DebugViewMode.Voxels, DebugViewMode.Confidence, DebugViewMode.GeoNormal };
+        private static readonly string[] ViewsEn = { "Final", "GI only", "Voxels", "Reach", "Normals" };
+        private static readonly string[] ViewsRu = { "Итог", "Свет", "Воксели", "Охват", "Нормали" };
+        private static readonly float[] Spacings = { 1f, 1.5f, 2f };
+        private static readonly string[] SpacingsEn = { "1 m", "1.5 m", "2 m" }, SpacingsRu = { "1 м", "1,5 м", "2 м" };
+        private static readonly int[] Probes = { 192, 384, 768 }, Rays = { 32, 48, 64 };
+        private static readonly string[] ProbesText = { "192", "384", "768" }, RaysText = { "32", "48", "64" };
 
         private readonly GiState _state;
-        private readonly Action _onChanged;
-        private readonly Action _onForceRebuild;
-        private readonly Action _onMeasure;
+        private readonly Action _onChanged, _onRebuild;
+        private readonly TsUi _ui = new TsUi(new Color32(242, 166, 62, 255));
         private readonly WindowInputBlocker _inputBlocker = new WindowInputBlocker();
-        private readonly GUIContent _sliderMeasure = new GUIContent(string.Empty);
-        private readonly float[] _sliderCachedVals = new float[SliderSlotCount];
-        private readonly string[] _sliderCachedLabels = new string[SliderSlotCount];
+        private readonly GUI.WindowFunction _draw;
 
-        // Rebuilt twice a second while the window is open.
-        private string _stats = string.Empty;
-        private float _nextStats;
+        private Rect _rect = new Rect(0f, 0f, Width, 480f);
+        private bool _placed, _isOpen, _changed;
+        private Fold _open;
+        private string _status = string.Empty, _details = string.Empty;
+        private float _nextStatus;
 
-        private Rect _rect = new Rect(24f, 180f, WinWidth, DefaultHeight);
-        private bool _rectInitialized;
-        private bool _showAdvanced;
-        private bool _isOpen;
-        private Vector2 _scroll;
-
-        // Skin resources
-        private bool _stylesReady;
-        private Font _font;
-        private Texture2D _texPanel;
-        private Texture2D _texSection;
-        private Texture2D _texBtn;
-        private Texture2D _texBtnHover;
-        private Texture2D _texBtnAccent;
-        private Texture2D _texBtnAccentHover;
-        private Texture2D _texSliderTrack;
-        private Texture2D _texSliderThumb;
-
-        private GUIStyle _winStyle;
-        private GUIStyle _sectionStyle;
-        private GUIStyle _titleStyle;
-        private GUIStyle _headerStyle;
-        private GUIStyle _labelStyle;
-        private GUIStyle _valueStyle;
-        private GUIStyle _mutedStyle;
-        private GUIStyle _btnStyle;
-        private GUIStyle _btnAccentStyle;
-        private GUIStyle _sliderStyle;
-        private GUIStyle _thumbStyle;
+        public GiWindow(GiState state, Action onChanged, Action onRebuild)
+        {
+            _state = state;
+            _onChanged = onChanged;
+            _onRebuild = onRebuild;
+            _draw = _ =>
+            {
+                Contents();
+                Vector2 move = _ui.Handle(IdMove, new Rect(0f, 0f, _rect.width, _ui.Px(46)));
+                if (move == Vector2.zero) return;
+                _rect.position += move;
+                KeepOnScreen();
+                _state.WindowX = _rect.x;
+                _state.WindowY = _rect.y;
+                _onChanged?.Invoke();
+            };
+        }
 
         public bool IsOpen
         {
@@ -67,561 +61,236 @@ namespace TSVoxelGI
             {
                 if (_isOpen == value) return;
                 _isOpen = value;
-                if (!_isOpen)
-                {
-                    _state.HoldBefore = false;
-                    GUIUtility.hotControl = 0;
-                    _inputBlocker.Sync(false, _rect);
-                }
+                _nextStatus = 0f;
+                if (!value) Release();
             }
         }
 
-        public GiWindow(GiState state, Action onChanged, Action onForceRebuild, Action onMeasure)
+        /// <summary>Lets go of everything that is held, also when the game loses the focus.</summary>
+        public void Release()
         {
-            _state = state;
-            _onChanged = onChanged;
-            _onForceRebuild = onForceRebuild;
-            _onMeasure = onMeasure;
-            for (int i = 0; i < SliderSlotCount; ++i)
-            {
-                _sliderCachedVals[i] = float.NaN;
-                _sliderCachedLabels[i] = string.Empty;
-            }
+            _state.HoldBefore = false;
+            TsUi.Release();
+            if (!_isOpen) _inputBlocker.Sync(false, _rect);
         }
 
-        public void SyncWindowPosFromState()
-        {
-            _rectInitialized = false;
-        }
+        public void SyncWindowPosFromState() => _placed = false;
 
         public void Draw()
         {
-            if (!_isOpen)
-            {
-                _inputBlocker.Sync(false, _rect);
-                return;
-            }
-
+            if (!_isOpen) return;
             if (Event.current.type == EventType.KeyDown && Event.current.keyCode == KeyCode.Escape)
             {
                 Event.current.Use();
                 IsOpen = false;
                 return;
             }
-
-            EnsureStyles();
-            EnsureRectInitialized();
-
-            Rect prev = _rect;
-            _rect = GUILayout.Window(WindowId, _rect, DrawWindowContents, GUIContent.none, _winStyle, GUILayout.Width(WinWidth));
-            ClampRect();
-
-            if (Mathf.Abs(_rect.x - prev.x) > 0.5f || Mathf.Abs(_rect.y - prev.y) > 0.5f)
+            Vector2Int screen = TsUi.ScreenSize;
+            _ui.Begin(screen.y);
+            _rect.width = _ui.Px(Width);
+            if (!_placed)
             {
-                _state.WindowX = _rect.x;
-                _state.WindowY = _rect.y;
-                _onChanged?.Invoke();
+                _placed = true;
+                _rect.x = _state.WindowX >= 0f ? _state.WindowX : 24f;
+                _rect.y = _state.WindowY >= 0f ? _state.WindowY : (screen.y - _rect.height) * 0.5f;
             }
-
+            KeepOnScreen();
+            _ui.Shadow(_rect);
+            GUI.Window(WindowId, _rect, _draw, string.Empty, GUIStyle.none);
             _inputBlocker.Sync(true, _rect);
         }
 
-        private void EnsureRectInitialized()
+        private void KeepOnScreen()
         {
-            if (_rectInitialized) return;
-            _rectInitialized = true;
-
-            float x = _state.WindowX >= 0f ? _state.WindowX : 24f;
-            float y = _state.WindowY >= 0f ? _state.WindowY : Mathf.Max(48f, (Screen.height - DefaultHeight) * 0.5f);
-            _rect = new Rect(x, y, WinWidth, _rect.height);
-            ClampRect();
+            Vector2Int screen = TsUi.ScreenSize;
+            _rect.x = Mathf.Clamp(_rect.x, 0f, Mathf.Max(0f, screen.x - _rect.width));
+            _rect.y = Mathf.Clamp(_rect.y, 0f, Mathf.Max(0f, screen.y - _rect.height));
         }
 
-        private void ClampRect()
+        /// <summary>Draws the contents at a fixed place without a Unity window. For tests and pictures.</summary>
+        internal void DrawAt(Vector2 position, int screenHeight)
         {
-            float maxX = Mathf.Max(0f, Screen.width - _rect.width);
-            float maxY = Mathf.Max(0f, Screen.height - Mathf.Min(_rect.height, Screen.height));
-            _rect.x = Mathf.Clamp(_rect.x, 0f, maxX);
-            _rect.y = Mathf.Clamp(_rect.y, 0f, maxY);
+            if (!_isOpen) return;
+            _ui.Begin(screenHeight);
+            _rect.width = _ui.Px(Width);
+            _ui.Shadow(new Rect(position, _rect.size));
+            GUI.BeginGroup(new Rect(position, _rect.size));
+            Contents();
+            GUI.EndGroup();
         }
 
-        private void DrawWindowContents(int id)
+        private string T(string english, string russian) => _state.Russian ? russian : english;
+
+        /// <summary>Everything inside the window, in window coordinates. Returns the height it needs.</summary>
+        internal float Contents()
         {
-            bool ru = _state.Russian;
-            bool changed = false;
+            _changed = false;
+            int x = _ui.Px(Margin), w = _ui.Px(Width) - x * 2;
+            _ui.Body(new Rect(0f, 0f, _ui.Px(Width), _rect.height));
 
-            // Header bar (draggable) — always balance BeginHorizontal/EndHorizontal before returning!
-            bool closeClicked = false;
-            GUILayout.BeginHorizontal();
-            GUILayout.Label(WindowTitle, _titleStyle, GUILayout.Height(22f));
-            GUILayout.FlexibleSpace();
-            if (GUILayout.Button(ru ? "RU" : "EN", _btnStyle, GUILayout.Width(34f), GUILayout.Height(22f)))
+            float y = _ui.Px(12);
+            Header(x, y, w);
+            y += _ui.Px(28 + 14);
+            y = Master(x, y, w);
+            _ui.Strength = _state.Enabled ? 1f : 0.45f;
+            y = Sliders(x, y, w);
+            _ui.Strength = 1f;
+            _ui.Divider(new Rect(x, y, w, 1f));
+            y += _ui.Px(6);
+            y = Quality(x, y, w);
+            y = Debug(x, y, w);
+            y += _ui.Px(6);
+            _ui.Divider(new Rect(x, y, w, 1f));
+            y += _ui.Px(12);
+            y = Footer(x, y, w);
+
+            if (Event.current.type == EventType.Repaint) _rect.height = y;
+            if (_changed) _onChanged?.Invoke();
+            return y;
+        }
+
+        private void Header(float x, float y, float w)
+        {
+            var title = new Rect(x, y, w, _ui.Px(28));
+            _ui.Title(title, GiPlugin.PluginName);
+            _ui.Note(new Rect(x + _ui.TitleWidth(GiPlugin.PluginName) + _ui.Px(8), y + _ui.Px(8), _ui.Px(60), _ui.Px(18)), GiPlugin.PluginVersion);
+            if (_ui.Button(IdLanguage, new Rect(x + w - _ui.Px(74), y, _ui.Px(40), _ui.Px(28)), T("EN", "RU")))
             {
-                _state.Russian = !ru;
-                changed = true;
+                _state.Russian = !_state.Russian;
+                _nextStatus = 0f;
+                _changed = true;
             }
-            if (GUILayout.Button("×", _btnStyle, GUILayout.Width(24f), GUILayout.Height(22f)))
+            if (_ui.Button(IdClose, new Rect(x + w - _ui.Px(28), y, _ui.Px(28), _ui.Px(28)), TsIcon.Close)) IsOpen = false;
+        }
+
+        private float Master(float x, float y, float w)
+        {
+            float hold = _ui.Px(132), h = _ui.Px(34);
+            _changed |= _ui.Toggle(IdEnabled, new Rect(x, y, w - hold - _ui.Px(8), h), T("Bounced light", "Отражённый свет"), ref _state.Enabled);
+            _state.HoldBefore = _ui.Hold(IdHold, new Rect(x + w - hold, y, hold, h), TsIcon.Eye, T("Hold: Before", "Держать: до")) && _isOpen;
+            return y + h + _ui.Px(16);
+        }
+
+        private float Sliders(float x, float y, float w)
+        {
+            GiState d = GiState.Defaults;
+            Slider(0, T("GI Intensity", "Сила GI"), ref _state.GiIntensity, 2.5f, 0.05f, d.GiIntensity, "F2");
+            Slider(1, T("Indoor Darkness", "Темнота помещений"), ref _state.IndoorDarkness, 1f, 0.01f, d.IndoorDarkness, "P0");
+            Slider(2, T("Sky Light", "Свет неба"), ref _state.SkyWeight, 2f, 0.05f, d.SkyWeight, "F2");
+            Slider(3, T("Sun Bounce", "Отскок солнца"), ref _state.SunBounce, 3f, 0.05f, d.SunBounce, "F2");
+            Slider(4, T("Torch Bounce", "Отскок факелов"), ref _state.TorchBounce, 5f, 0.05f, d.TorchBounce, "F2");
+            Slider(5, T("Multi-Bounce", "Мульти-отскок"), ref _state.MultiBounce, 1f, 0.01f, d.MultiBounce, "P0");
+            return y + _ui.Px(6);
+
+            void Slider(int n, string label, ref float value, float max, float step, float standard, string format)
             {
-                closeClicked = true;
+                _changed |= _ui.Slider(IdSliders + n, new Rect(x, y, w, _ui.SliderHeight), label, ref value, 0f, max, step, standard, format);
+                y += _ui.SliderHeight + _ui.Px(2);
             }
-            GUILayout.EndHorizontal();
+        }
 
-            if (closeClicked)
+        private float Quality(float x, float y, float w)
+        {
+            string[] spacings = _state.Russian ? SpacingsRu : SpacingsEn;
+            int spacing = Mathf.Max(0, Array.IndexOf(Spacings, _state.ProbeSpacing));
+            y = FoldRow(IdQuality, x, y, w, T("Quality", "Качество"), spacings[spacing], Fold.Quality, false);
+            float row = _ui.Px(38), full = row * 3f + _ui.Px(4), shown = _ui.BeginFold(IdQuality, new Rect(0f, y, _ui.Px(Width), full), _open == Fold.Quality);
+            if (shown > 0f)
             {
-                IsOpen = false;
-                GUI.DragWindow(new Rect(0, 0, 10000, 26));
-                return;
+                if (Row(0, IdSpacing, T("Spacing", "Шаг проб"), spacings, ref spacing)) _state.SetSpacing(Spacings[spacing]);
+                Pick(1, IdProbes, T("Probes per frame", "Проб за кадр"), Probes, ProbesText, ref _state.ProbesPerFrame);
+                Pick(2, IdRays, T("Rays per probe", "Лучей на пробу"), Rays, RaysText, ref _state.RaysPerProbe);
             }
+            TsUi.EndFold();
+            return y + shown;
 
-            GUILayout.Space(6f);
-
-            // Master ON/OFF + Hold Before
-            GUILayout.BeginHorizontal();
-            string toggleLabel = _state.Enabled ? (ru ? "GI: ВКЛ" : "GI: ON") : (ru ? "GI: ВЫКЛ" : "GI: OFF");
-            if (GUILayout.Button(toggleLabel, _state.Enabled ? _btnAccentStyle : _btnStyle, GUILayout.Height(26f)))
+            bool Row(int n, int id, string label, string[] options, ref int selected)
             {
-                _state.Enabled = !_state.Enabled;
-                changed = true;
+                float top = _ui.Px(4) + row * n, choice = _ui.Px(180);
+                _ui.Label(new Rect(x, top, w - choice, _ui.Px(30)), label);
+                bool changed = _ui.Choice(id, new Rect(x + w - choice, top, choice, _ui.Px(30)), options, ref selected);
+                _changed |= changed;
+                return changed;
             }
 
-            GUILayout.Space(4f);
-            GUILayout.RepeatButton(ru ? "Удерж.: До" : "Hold: Before", _state.HoldBefore ? _btnAccentStyle : _btnStyle, GUILayout.Width(112f), GUILayout.Height(26f));
-            Rect holdRect = GUILayoutUtility.GetLastRect();
-            if (Event.current.type == EventType.Repaint)
-                _state.HoldBefore = Input.GetMouseButton(0) && holdRect.Contains(Event.current.mousePosition);
-            GUILayout.EndHorizontal();
+            void Pick(int n, int id, string label, int[] values, string[] options, ref int value)
+            {
+                int selected = Array.IndexOf(values, value);
+                if (Row(n, id, label, options, ref selected)) value = values[selected];
+            }
+        }
 
-            GUILayout.Space(6f);
+        private float Debug(float x, float y, float w)
+        {
+            string[] names = _state.Russian ? ViewsRu : ViewsEn;
+            int view = Mathf.Max(0, Array.IndexOf(Views, _state.DebugView));
+            // A debug view looks broken to someone who forgot about it, so the closed fold names it.
+            y = FoldRow(IdDebug, x, y, w, T("Debugging", "Отладка"), view > 0 ? names[view] : string.Empty, Fold.Debug, view > 0);
+            float full = _ui.Px(4 + 30 + 10 + 34 + 10 + 34 + 6), shown = _ui.BeginFold(IdDebug, new Rect(0f, y, _ui.Px(Width), full), _open == Fold.Debug);
+            if (shown > 0f)
+            {
+                float top = _ui.Px(4);
+                if (_ui.Choice(IdView, new Rect(x, top, w, _ui.Px(30)), names, ref view)) _state.DebugView = Views[view];
+                top += _ui.Px(30 + 10);
+                if (_ui.Button(IdRebuild, new Rect(x, top, w, _ui.Px(34)), T("Rebuild light", "Пересчитать свет"))) _onRebuild?.Invoke();
+                top += _ui.Px(34 + 10);
+                _ui.Note(new Rect(x, top, w, _ui.Px(36)), _details);
+            }
+            TsUi.EndFold();
+            return y + shown;
+        }
 
-            float maxScrollH = Mathf.Clamp(Screen.height - 170f, 240f, 520f);
-            _scroll = GUILayout.BeginScrollView(_scroll, GUILayout.MaxHeight(maxScrollH));
+        // One fold at a time keeps the window short enough for a 720p screen.
+        private float FoldRow(int id, float x, float y, float w, string label, string note, Fold fold, bool notable)
+        {
+            if (_ui.Fold(id, new Rect(x, y, w, _ui.Px(32)), label, note, _open == fold, notable)) _open = _open == fold ? Fold.None : fold;
+            return y + _ui.Px(32);
+        }
 
-            // Section 1: Lighting Balance
-            GUILayout.BeginVertical(_sectionStyle);
-            GUILayout.Label(ru ? "Баланс GI" : "GI Lighting", _headerStyle);
-            changed |= DrawSlider(0, ru ? "Сила GI" : "GI Intensity", ref _state.GiIntensity, 0f, 2.5f, GiState.Defaults.GiIntensity, "F2");
-            changed |= DrawSlider(1, ru ? "Темнота помещений" : "Indoor Darkness", ref _state.IndoorDarkness, 0f, 1.0f, GiState.Defaults.IndoorDarkness, "P0");
-            changed |= DrawSlider(2, ru ? "Свет неба" : "Sky GI Weight", ref _state.SkyWeight, 0f, 2.0f, GiState.Defaults.SkyWeight, "F2");
-            changed |= DrawSlider(3, ru ? "Отскок солнца" : "Sun Bounce", ref _state.SunBounce, 0f, 3.0f, GiState.Defaults.SunBounce, "F2");
-            changed |= DrawSlider(4, ru ? "Отскок факелов" : "Torch Bounce", ref _state.TorchBounce, 0f, 5.0f, GiState.Defaults.TorchBounce, "F2");
-            changed |= DrawSlider(5, ru ? "Мульти-отскок" : "Multi-Bounce", ref _state.MultiBounce, 0f, 1.0f, GiState.Defaults.MultiBounce, "P0");
-            GUILayout.EndVertical();
-
-            GUILayout.Space(6f);
-
-            // Section 2: Debug View & Actions
-            GUILayout.BeginVertical(_sectionStyle);
-            GUILayout.Label(ru ? "Режим отладки" : "Debug View", _headerStyle);
-            GUILayout.BeginHorizontal();
-            DrawDebugBtn(ru ? "Итог" : "Final", DebugViewMode.Final);
-            DrawDebugBtn(ru ? "Только GI" : "GI Only", DebugViewMode.GiOnly);
-            DrawDebugBtn(ru ? "Воксели" : "Voxels", DebugViewMode.Voxels);
-            GUILayout.EndHorizontal();
-            GUILayout.BeginHorizontal();
-            DrawDebugBtn(ru ? "Доверие к GI" : "Confidence", DebugViewMode.Confidence);
-            DrawDebugBtn(ru ? "Гео-нормаль" : "Geo Normal", DebugViewMode.GeoNormal);
-            GUILayout.EndHorizontal();
-
-            GUILayout.Space(4f);
-            GUILayout.BeginHorizontal();
-            if (GUILayout.Button(ru ? "Перевокселизировать" : "Re-Voxelize", _btnStyle, GUILayout.Height(24f)))
-                _onForceRebuild?.Invoke();
-            GUILayout.Space(4f);
-            if (GUILayout.Button(ru ? "Сброс всех" : "Reset All", _btnStyle, GUILayout.Width(96f), GUILayout.Height(24f)))
+        private float Footer(float x, float y, float w)
+        {
+            if (Time.unscaledTime >= _nextStatus) DescribeStatus();
+            float reset = _ui.Px(122), h = _ui.Px(32);
+            bool failed = _state.Status == GiStatusKind.Failed || _state.Status == GiStatusKind.RequiresDeferred;
+            Color lamp = failed ? TsUi.Warning : _state.Status == GiStatusKind.Active ? _ui.Accent : TsUi.Muted;
+            _ui.Lamp(new Vector2(x + _ui.Px(5), y + h * 0.5f), lamp);
+            _ui.Note(new Rect(x + _ui.Px(16), y + (h - _ui.Px(17)) * 0.5f, w - reset - _ui.Px(20), _ui.Px(18)), _status,
+                failed || _state.DroppedLights > 0 ? TsUi.Warning : TsUi.Muted);
+            if (_ui.Button(IdReset, new Rect(x + w - reset, y, reset, h), T("Reset all", "Сбросить всё")))
             {
                 _state.ResetDefaults();
-                _onForceRebuild?.Invoke();
-                changed = true;
+                _onRebuild?.Invoke();
+                _changed = true;
             }
-            GUILayout.EndHorizontal();
-
-            GUILayout.Space(4f);
-            string measure = _state.Measuring ? (ru ? "Идёт замер..." : "Measuring...") : (ru ? "Проверить мерцание (10 с)" : "Check for flicker (10 s)");
-            if (GUILayout.Button(measure, _state.Measuring ? _btnAccentStyle : _btnStyle, GUILayout.Height(24f)) && !_state.Measuring)
-                _onMeasure?.Invoke();
-            GUILayout.EndVertical();
-
-            GUILayout.Space(6f);
-
-            // Section 3: Collapsible Advanced DDGI Tuning
-            GUILayout.BeginVertical(_sectionStyle);
-            GUILayout.BeginHorizontal();
-            GUILayout.Label(ru ? "Продвинутые (DDGI)" : "Advanced (DDGI)", _headerStyle);
-            GUILayout.FlexibleSpace();
-            if (GUILayout.Button(_showAdvanced ? (ru ? "Скрыть ▴" : "Hide ▴") : (ru ? "Доп ▾" : "Adv ▾"), _btnStyle, GUILayout.Width(64f), GUILayout.Height(20f)))
-                _showAdvanced = !_showAdvanced;
-            GUILayout.EndHorizontal();
-
-            if (_showAdvanced)
-            {
-                GUILayout.Space(4f);
-
-                // Probes/frame budget selector
-                GUILayout.BeginHorizontal();
-                GUILayout.Label(ru ? "Проб/кадр" : "Probes/Frame", _labelStyle, GUILayout.Width(104f));
-                changed |= DrawIntChip("192", 192, ref _state.ProbesPerFrame);
-                changed |= DrawIntChip("384", 384, ref _state.ProbesPerFrame);
-                changed |= DrawIntChip("768", 768, ref _state.ProbesPerFrame);
-                GUILayout.EndHorizontal();
-
-                // Rays/probe selector
-                GUILayout.BeginHorizontal();
-                GUILayout.Label(ru ? "Лучей/проба" : "Rays/Probe", _labelStyle, GUILayout.Width(104f));
-                changed |= DrawIntChip("32", 32, ref _state.RaysPerProbe);
-                changed |= DrawIntChip("48", 48, ref _state.RaysPerProbe);
-                changed |= DrawIntChip("64", 64, ref _state.RaysPerProbe);
-                GUILayout.EndHorizontal();
-
-                // Probe spacing selector
-                GUILayout.BeginHorizontal();
-                GUILayout.Label(ru ? "Шаг проб (м)" : "Spacing (m)", _labelStyle, GUILayout.Width(104f));
-                changed |= DrawFloatChip("1.0", 1.0f, ref _state.ProbeSpacing);
-                changed |= DrawFloatChip("1.5", 1.5f, ref _state.ProbeSpacing);
-                changed |= DrawFloatChip("2.0", 2.0f, ref _state.ProbeSpacing);
-                GUILayout.EndHorizontal();
-
-                int maxRad = GiState.MaxRadius(_state.ProbeSpacing);
-                if (_state.GiRadius > maxRad)
-                {
-                    _state.GiRadius = maxRad;
-                    changed = true;
-                }
-                changed |= DrawRadiusSlider(ru ? "Радиус GI (м)" : "GI Radius (m)", ref _state.GiRadius, maxRad);
-
-                changed |= DrawSlider(6, ru ? "Стабильность" : "Stability", ref _state.Stability, 0.60f, 0.97f, GiState.Defaults.Stability, "F2");
-                changed |= DrawSlider(7, ru ? "Normal Bias" : "Normal Bias", ref _state.NormalBias, 0.05f, 1.00f, GiState.Defaults.NormalBias, "F2");
-                changed |= DrawSlider(8, ru ? "View Bias" : "View Bias", ref _state.ViewBias, 0.0f, 0.80f, GiState.Defaults.ViewBias, "F2");
-
-                GUILayout.Space(2f);
-                GUILayout.BeginHorizontal();
-                string relocLabel = ru
-                    ? (_state.ProbeRelocation ? "Релокация: ВКЛ" : "Релокация: ВЫКЛ")
-                    : (_state.ProbeRelocation ? "Relocation: ON" : "Relocation: OFF");
-                if (GUILayout.Button(relocLabel, _state.ProbeRelocation ? _btnAccentStyle : _btnStyle, GUILayout.Height(22f)))
-                {
-                    _state.ProbeRelocation = !_state.ProbeRelocation;
-                    changed = true;
-                }
-                GUILayout.Space(4f);
-                string cacheLabel = ru
-                    ? (_state.ScreenColors ? "Цвета с экрана: ВКЛ" : "Цвета с экрана: ВЫКЛ")
-                    : (_state.ScreenColors ? "Screen Colors: ON" : "Screen Colors: OFF");
-                if (GUILayout.Button(cacheLabel, _state.ScreenColors ? _btnAccentStyle : _btnStyle, GUILayout.Height(22f)))
-                {
-                    _state.ScreenColors = !_state.ScreenColors;
-                    changed = true;
-                }
-                GUILayout.EndHorizontal();
-            }
-            GUILayout.EndVertical();
-
-            GUILayout.EndScrollView();
-
-            // Telemetry footer (cached, zero steady-state GC allocations)
-            GUILayout.Space(5f);
-            if (!string.IsNullOrEmpty(_state.Message) && Time.unscaledTime <= _state.MessageUntil)
-                GUILayout.Label(_state.Message, _headerStyle);
-            GUILayout.Label(GetFormattedStats(ru), _mutedStyle);
-            GUILayout.Label(ru ? "ПКМ по ползунку — сброс | Esc — закрыть" : "RMB on slider = reset | Esc = close", _mutedStyle);
-
-            if (changed)
-                _onChanged?.Invoke();
-
-            GUI.DragWindow(new Rect(0, 0, 10000, 26));
+            return y + h + _ui.Px(14);
         }
 
-        private void DrawDebugBtn(string label, DebugViewMode mode)
+        private void DescribeStatus()
         {
-            bool active = _state.DebugView == mode;
-            if (GUILayout.Button(label, active ? _btnAccentStyle : _btnStyle, GUILayout.Height(22f)))
-                _state.DebugView = mode;
-        }
-
-        private string GetFormattedStats(bool ru)
-        {
-            if (Time.unscaledTime < _nextStats) return _stats;
-            _nextStats = Time.unscaledTime + 0.5f;
-            _stats = GetLocalizedStatus(_state.Status, ru);
-            if (_state.Status != GiStatusKind.Active) return _stats;
-            int lights = _state.NativeLights + _state.SceneLights + _state.DynamicLights;
-            _stats += ru
-                ? $" | Зон {_state.Zones} | Света {lights}\n{_state.VisibleProbes} проб на экране из {_state.Probes} | Радиус {_state.ActiveRadius} м"
-                : $" | Zones {_state.Zones} | Lights {lights}\n{_state.VisibleProbes} probes on screen of {_state.Probes} | Radius {_state.ActiveRadius} m";
-            if (_state.DroppedLights > 0) _stats += ru ? $"\nСверх лимита света: {_state.DroppedLights}" : $"\nLights over the limit: {_state.DroppedLights}";
-            return _stats;
-        }
-
-        private static string GetLocalizedStatus(GiStatusKind kind, bool ru)
-        {
-            switch (kind)
+            _nextStatus = Time.unscaledTime + 0.5f;
+            int lamps = _state.NativeLights + _state.SceneLights + _state.DynamicLights;
+            switch (_state.Status)
             {
-                case GiStatusKind.Failed: return ru ? "Ошибка, см. журнал" : "Failed, see the log";
-                case GiStatusKind.Disabled: return ru ? "Выключен" : "Disabled";
-                case GiStatusKind.WaitingForBoard: return ru ? "Ожидание доски" : "Waiting for board";
-                case GiStatusKind.RequiresDeferred: return ru ? "Нужен Deferred" : "Requires Deferred";
-                case GiStatusKind.Voxelizing: return ru ? "Вокселизация..." : "Voxelizing...";
-                case GiStatusKind.Active: return ru ? "Активен" : "Active";
-                default: return string.Empty;
+                case GiStatusKind.Failed: _status = T("Failed, see the log", "Ошибка, см. журнал"); break;
+                case GiStatusKind.Disabled: _status = T("Off", "Выключен"); break;
+                case GiStatusKind.WaitingForBoard: _status = T("Waiting for a board", "Ожидание доски"); break;
+                case GiStatusKind.RequiresDeferred: _status = T("Needs deferred rendering", "Нужен режим Deferred"); break;
+                case GiStatusKind.Voxelizing: _status = T("Reading the board", "Чтение доски"); break;
+                default:
+                    _status = _state.DroppedLights > 0
+                        ? T($"Lamps: {lamps}, {_state.DroppedLights} too many", $"Ламп: {lamps}, лишних: {_state.DroppedLights}")
+                        : T($"Active, lamps: {lamps}", $"Работает, ламп: {lamps}");
+                    break;
             }
-        }
-
-        private bool DrawIntChip(string label, int val, ref int target)
-        {
-            bool active = target == val;
-            if (GUILayout.Button(label, active ? _btnAccentStyle : _btnStyle, GUILayout.Height(20f)))
-            {
-                if (!active) { target = val; return true; }
-            }
-            return false;
-        }
-
-        private bool DrawFloatChip(string label, float val, ref float target)
-        {
-            bool active = Mathf.Abs(target - val) < 0.02f;
-            if (GUILayout.Button(label, active ? _btnAccentStyle : _btnStyle, GUILayout.Height(20f)))
-            {
-                if (!active) { target = val; return true; }
-            }
-            return false;
-        }
-
-        private bool DrawSlider(int slot, string label, ref float value, float min, float max, float defaultVal, string fmt)
-        {
-            GUILayout.BeginHorizontal();
-            GUILayout.Label(label, _labelStyle, GUILayout.Width(104f));
-
-            Rect sliderRect = GUILayoutUtility.GetRect(_sliderMeasure, _sliderStyle, GUILayout.ExpandWidth(true), GUILayout.Height(18f));
-            Event ev = Event.current;
-            bool reset = false;
-            if (ev.type == EventType.MouseDown && ev.button == 1 && sliderRect.Contains(ev.mousePosition))
-            {
-                ev.Use();
-                if (Mathf.Abs(value - defaultVal) > 0.0005f)
-                {
-                    value = defaultVal;
-                    reset = true;
-                }
-            }
-
-            float next = GUI.HorizontalSlider(sliderRect, value, min, max, _sliderStyle, _thumbStyle);
-            bool modified = reset;
-            if (!reset && Mathf.Abs(next - value) > 0.0005f)
-            {
-                // Round values are hard to hit with the mouse.
-                float step = max - min > 1.5f ? 0.05f : 0.01f;
-                next = Mathf.Clamp(Mathf.Round(next / step) * step, min, max);
-                modified = Mathf.Abs(next - value) > 0.0005f;
-                value = next;
-            }
-
-            if (float.IsNaN(_sliderCachedVals[slot]) || Mathf.Abs(value - _sliderCachedVals[slot]) > 0.0005f)
-            {
-                _sliderCachedVals[slot] = value;
-                _sliderCachedLabels[slot] = value.ToString(fmt);
-            }
-
-            GUILayout.Label(_sliderCachedLabels[slot], _valueStyle, GUILayout.Width(44f));
-            GUILayout.EndHorizontal();
-            return modified;
-        }
-
-        private bool DrawRadiusSlider(string label, ref int radius, int maxRad)
-        {
-            const int defaultRad = 32;
-            radius = Mathf.Clamp(((radius + 2) / 4) * 4, 16, maxRad);
-
-            GUILayout.BeginHorizontal();
-            GUILayout.Label(label, _labelStyle, GUILayout.Width(104f));
-
-            Rect sliderRect = GUILayoutUtility.GetRect(_sliderMeasure, _sliderStyle, GUILayout.ExpandWidth(true), GUILayout.Height(18f));
-            Event ev = Event.current;
-            bool reset = false;
-            if (ev.type == EventType.MouseDown && ev.button == 1 && sliderRect.Contains(ev.mousePosition))
-            {
-                ev.Use();
-                int targetDefault = Mathf.Min(defaultRad, maxRad);
-                if (radius != targetDefault)
-                {
-                    radius = targetDefault;
-                    reset = true;
-                }
-            }
-
-            float raw = GUI.HorizontalSlider(sliderRect, radius, 16f, maxRad, _sliderStyle, _thumbStyle);
-            bool modified = reset;
-            if (!reset)
-            {
-                int snapped = Mathf.Clamp(((Mathf.RoundToInt(raw) + 2) / 4) * 4, 16, maxRad);
-                if (snapped != radius)
-                {
-                    radius = snapped;
-                    modified = true;
-                }
-            }
-
-            int labelIdx = Mathf.Clamp((radius - 16) / 4, 0, RadiusStepLabels.Length - 1);
-            GUILayout.Label(RadiusStepLabels[labelIdx], _valueStyle, GUILayout.Width(44f));
-            GUILayout.EndHorizontal();
-            return modified;
-        }
-
-        private void EnsureStyles()
-        {
-            if (_stylesReady) return;
-            _stylesReady = true;
-
-            _font = Font.CreateDynamicFontFromOSFont(new[] { "Segoe UI", "Arial" }, 13);
-            _texPanel = MakeBorderTex(new Color32(19, 25, 35, 248), new Color32(46, 60, 78, 255));
-            _texSection = MakeBorderTex(new Color32(29, 38, 51, 255), new Color32(44, 57, 74, 255));
-            _texBtn = MakeBorderTex(new Color32(36, 48, 64, 255), new Color32(55, 72, 94, 255));
-            _texBtnHover = MakeBorderTex(new Color32(48, 64, 86, 255), new Color32(74, 98, 128, 255));
-            _texBtnAccent = MakeBorderTex(new Color32(47, 99, 146, 255), new Color32(76, 138, 196, 255));
-            _texBtnAccentHover = MakeBorderTex(new Color32(60, 118, 172, 255), new Color32(94, 158, 218, 255));
-            _texSliderTrack = MakeSolidTex(new Color32(16, 22, 31, 255));
-            _texSliderThumb = MakeSolidTex(new Color32(120, 175, 224, 255));
-
-            _winStyle = new GUIStyle(GUI.skin.window)
-            {
-                font = _font,
-                padding = new RectOffset(10, 10, 8, 8),
-                border = new RectOffset(2, 2, 2, 2)
-            };
-            _winStyle.normal.background = _texPanel;
-            _winStyle.onNormal.background = _texPanel;
-
-            _sectionStyle = new GUIStyle(GUI.skin.box)
-            {
-                padding = new RectOffset(8, 8, 6, 6),
-                margin = new RectOffset(0, 0, 2, 2),
-                border = new RectOffset(2, 2, 2, 2)
-            };
-            _sectionStyle.normal.background = _texSection;
-
-            _titleStyle = new GUIStyle(GUI.skin.label)
-            {
-                font = _font,
-                fontSize = 14,
-                fontStyle = FontStyle.Bold,
-                alignment = TextAnchor.MiddleLeft,
-                clipping = TextClipping.Overflow,
-                padding = new RectOffset(0, 0, 0, 2)
-            };
-            _titleStyle.normal.textColor = new Color32(232, 240, 248, 255);
-
-            _headerStyle = new GUIStyle(GUI.skin.label)
-            {
-                font = _font,
-                fontSize = 12,
-                fontStyle = FontStyle.Bold
-            };
-            _headerStyle.normal.textColor = new Color32(170, 200, 232, 255);
-
-            _labelStyle = new GUIStyle(GUI.skin.label)
-            {
-                font = _font,
-                fontSize = 12,
-                alignment = TextAnchor.MiddleLeft
-            };
-            _labelStyle.normal.textColor = new Color32(215, 226, 238, 255);
-
-            _valueStyle = new GUIStyle(_labelStyle)
-            {
-                alignment = TextAnchor.MiddleRight
-            };
-            _valueStyle.normal.textColor = new Color32(170, 188, 208, 255);
-
-            _mutedStyle = new GUIStyle(GUI.skin.label)
-            {
-                font = _font,
-                fontSize = 11,
-                wordWrap = true
-            };
-            _mutedStyle.normal.textColor = new Color32(142, 160, 182, 255);
-
-            _btnStyle = new GUIStyle(GUI.skin.button)
-            {
-                font = _font,
-                fontSize = 12,
-                border = new RectOffset(2, 2, 2, 2),
-                padding = new RectOffset(6, 6, 2, 2)
-            };
-            _btnStyle.normal.background = _texBtn;
-            _btnStyle.hover.background = _texBtnHover;
-            _btnStyle.active.background = _texBtnAccent;
-            _btnStyle.normal.textColor = new Color32(220, 230, 242, 255);
-            _btnStyle.hover.textColor = Color.white;
-            _btnStyle.active.textColor = Color.white;
-
-            _btnAccentStyle = new GUIStyle(_btnStyle);
-            _btnAccentStyle.normal.background = _texBtnAccent;
-            _btnAccentStyle.hover.background = _texBtnAccentHover;
-            _btnAccentStyle.normal.textColor = Color.white;
-
-            _sliderStyle = new GUIStyle(GUI.skin.horizontalSlider)
-            {
-                fixedHeight = 8f,
-                margin = new RectOffset(4, 4, 6, 4)
-            };
-            _sliderStyle.normal.background = _texSliderTrack;
-
-            _thumbStyle = new GUIStyle(GUI.skin.horizontalSliderThumb)
-            {
-                fixedWidth = 10f,
-                fixedHeight = 14f
-            };
-            _thumbStyle.normal.background = _texSliderThumb;
-            _thumbStyle.hover.background = _texSliderThumb;
-            _thumbStyle.active.background = _texSliderThumb;
-        }
-
-        private static Texture2D MakeSolidTex(Color32 c)
-        {
-            var tex = new Texture2D(1, 1, TextureFormat.RGBA32, false)
-            {
-                hideFlags = HideFlags.HideAndDontSave,
-                filterMode = FilterMode.Point
-            };
-            tex.SetPixel(0, 0, c);
-            tex.Apply(false, true);
-            return tex;
-        }
-
-        private static Texture2D MakeBorderTex(Color32 fill, Color32 border)
-        {
-            var tex = new Texture2D(5, 5, TextureFormat.RGBA32, false)
-            {
-                hideFlags = HideFlags.HideAndDontSave,
-                filterMode = FilterMode.Point,
-                wrapMode = TextureWrapMode.Clamp
-            };
-            for (int y = 0; y < 5; ++y)
-                for (int x = 0; x < 5; ++x)
-                    tex.SetPixel(x, y, (x == 0 || y == 0 || x == 4 || y == 4) ? border : fill);
-            tex.Apply(false, true);
-            return tex;
+            _details = _state.Status != GiStatusKind.Active ? string.Empty : T(
+                $"Probes: {_state.VisibleProbes} on screen of {_state.Probes}\nBoard zones: {_state.Zones}, radius: {_state.ActiveRadius} m",
+                $"Проб: {_state.VisibleProbes} на экране из {_state.Probes}\nЗон доски: {_state.Zones}, радиус: {_state.ActiveRadius} м");
         }
 
         public void Dispose()
         {
             _inputBlocker.Dispose();
-            DestroyTex(ref _texPanel);
-            DestroyTex(ref _texSection);
-            DestroyTex(ref _texBtn);
-            DestroyTex(ref _texBtnHover);
-            DestroyTex(ref _texBtnAccent);
-            DestroyTex(ref _texBtnAccentHover);
-            DestroyTex(ref _texSliderTrack);
-            DestroyTex(ref _texSliderThumb);
-            if (_font != null) { Object.Destroy(_font); _font = null; }
-        }
-
-        private static void DestroyTex(ref Texture2D tex)
-        {
-            if (tex != null)
-            {
-                Object.Destroy(tex);
-                tex = null;
-            }
+            _ui.Dispose();
         }
     }
 }

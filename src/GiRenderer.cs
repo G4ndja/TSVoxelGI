@@ -601,7 +601,6 @@ namespace TSVoxelGI
             else _compositeCmd.SetRenderTarget(BuiltinRenderTextureType.CameraTarget);
             _compositeCmd.DrawProcedural(Matrix4x4.identity, _material, PassComposite, MeshTopology.Triangles, 6, 1);
             _compositeCmd.SetRenderTarget(BuiltinRenderTextureType.CameraTarget);
-            CompositeRecorded?.Invoke(_compositeCmd, screen);
             _compositeCmd.ReleaseTemporaryRT(IdSceneCopy);
             if (_hasReflections) _compositeCmd.ReleaseTemporaryRT(IdReflectionCopy);
 
@@ -616,12 +615,7 @@ namespace TSVoxelGI
         }
 
         /// <summary>The value of _TSVGI_DebugParams that draws a view.</summary>
-        public Vector4 ViewParams(DebugViewMode view) => new Vector4((int)view, _hasAmbient ? 1f : 0f, _hasReflections ? 1f : 0f, 0f);
-
-        /// <summary>Lets diagnostics append passes while the scene copy still exists.</summary>
-        public event Action<CommandBuffer, Vector2Int> CompositeRecorded;
-
-        public void RecordAgain() => _commandsDirty = true;
+        private Vector4 ViewParams(DebugViewMode view) => new Vector4((int)view, _hasAmbient ? 1f : 0f, _hasReflections ? 1f : 0f, 0f);
 
         private bool CreateAmbientCopy()
         {

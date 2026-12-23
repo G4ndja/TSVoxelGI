@@ -514,7 +514,7 @@ public static class GiTests
     private static bool _running;
 
     /// <summary>Builds the shader bundle and runs everything. build.ps1 calls this.</summary>
-    public static void All() => Guard(() => { BuildVoxelGiShader.Build(); Logic(); Sources(); Changes(); Quality(); Views(); Furniture(); });
+    public static void All() => Guard(() => { BuildVoxelGiShader.Build(); Logic(); Sources(); Changes(); Quality(); Views(); Furniture(); UiTests.Run(); });
 
     private static void Guard(Action tests)
     {

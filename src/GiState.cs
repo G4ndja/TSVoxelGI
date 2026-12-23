@@ -24,9 +24,6 @@ namespace TSVoxelGI
         public GiStatusKind Status = GiStatusKind.WaitingForBoard;
         public int Probes, VisibleProbes, ActiveRadius, Zones;
         public int NativeLights, SceneLights, DynamicLights, DroppedLights;
-        public bool Measuring;
-        public string Message = string.Empty;
-        public float MessageUntil;
 
         public static readonly GiState Defaults = new GiState();
 
@@ -50,6 +47,13 @@ namespace TSVoxelGI
             ProbeRelocation = true;
             ScreenColors = true;
             DebugView = DebugViewMode.Final;
+        }
+
+        /// <summary>The grid has a limited number of probes, so wider spacing reaches further.</summary>
+        public void SetSpacing(float spacing)
+        {
+            ProbeSpacing = Mathf.Clamp(Mathf.Round(spacing * 2f) * 0.5f, 1f, 2f);
+            GiRadius = MaxRadius(ProbeSpacing);
         }
 
         public static int MaxRadius(float spacing) => spacing <= 1.25f ? 32 : 40;
