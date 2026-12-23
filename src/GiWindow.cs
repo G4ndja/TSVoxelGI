@@ -14,33 +14,21 @@ namespace TSVoxelGI
         private const float WinWidth = 328f;
         private const float DefaultHeight = 520f;
         private const int SliderSlotCount = 9;
-        private const string WindowTitle = "TSVoxelGI Prototype v" + GiPlugin.PluginVersion;
+        private const string WindowTitle = "TSVoxelGI v" + GiPlugin.PluginVersion;
         private static readonly string[] RadiusStepLabels = { "16m", "20m", "24m", "28m", "32m", "36m", "40m" };
 
         private readonly GiState _state;
         private readonly Action _onChanged;
         private readonly Action _onForceRebuild;
-        private readonly Action _onDumpDiagnostics;
+        private readonly Action _onMeasure;
         private readonly WindowInputBlocker _inputBlocker = new WindowInputBlocker();
         private readonly GUIContent _sliderMeasure = new GUIContent(string.Empty);
         private readonly float[] _sliderCachedVals = new float[SliderSlotCount];
         private readonly string[] _sliderCachedLabels = new string[SliderSlotCount];
 
-        // Cached telemetry footer state (zero per-frame OnGUI string allocations)
-        private string _cachedStats = string.Empty;
-        private string _cachedDumpBtnLabel = string.Empty;
-        private bool _lastDumpBtnRu;
-        private bool _lastDumpBtnRec;
-        private int _lastDumpBtnFrame = -1;
-        private bool _statsInit;
-        private bool _lastStatsRu;
-        private GiStatusKind _lastStatsKind;
-        private int _lastStatsZones;
-        private int _lastProbes, _lastRadius, _lastBudget;
-        private int _lastStatsTotalLights;
-        private int _lastStatsNatLights;
-        private int _lastStatsScnLights;
-        private int _lastStatsDlLights;
+        // Rebuilt twice a second while the window is open.
+        private string _stats = string.Empty;
+        private float _nextStats;
 
         private Rect _rect = new Rect(24f, 180f, WinWidth, DefaultHeight);
         private bool _rectInitialized;
@@ -88,12 +76,12 @@ namespace TSVoxelGI
             }
         }
 
-        public GiWindow(GiState state, Action onChanged, Action onForceRebuild, Action onDumpDiagnostics)
+        public GiWindow(GiState state, Action onChanged, Action onForceRebuild, Action onMeasure)
         {
             _state = state;
             _onChanged = onChanged;
             _onForceRebuild = onForceRebuild;
-            _onDumpDiagnostics = onDumpDiagnostics;
+            _onMeasure = onMeasure;
             for (int i = 0; i < SliderSlotCount; ++i)
             {
                 _sliderCachedVals[i] = float.NaN;
@@ -212,11 +200,11 @@ namespace TSVoxelGI
             GUILayout.BeginVertical(_sectionStyle);
             GUILayout.Label(ru ? "Баланс GI" : "GI Lighting", _headerStyle);
             changed |= DrawSlider(0, ru ? "Сила GI" : "GI Intensity", ref _state.GiIntensity, 0f, 2.5f, 1.0f, "F2");
-            changed |= DrawSlider(1, ru ? "Замена Ambient" : "Ambient Replace", ref _state.AmbientReplace, 0f, 1.0f, 0.85f, "P0");
+            changed |= DrawSlider(1, ru ? "Замена Ambient" : "Ambient Replace", ref _state.AmbientReplace, 0f, 1.0f, 0.9f, "P0");
             changed |= DrawSlider(2, ru ? "Свет неба" : "Sky GI Weight", ref _state.SkyWeight, 0f, 2.0f, 1.0f, "F2");
-            changed |= DrawSlider(3, ru ? "Отскок солнца" : "Sun Bounce", ref _state.SunBounce, 0f, 3.0f, 1.25f, "F2");
-            changed |= DrawSlider(4, ru ? "Отскок факелов" : "Torch Bounce", ref _state.TorchBounce, 0f, 3.0f, 1.50f, "F2");
-            changed |= DrawSlider(5, ru ? "Мульти-отскок" : "Multi-Bounce", ref _state.MultiBounce, 0f, 0.90f, 0.72f, "P0");
+            changed |= DrawSlider(3, ru ? "Отскок солнца" : "Sun Bounce", ref _state.SunBounce, 0f, 3.0f, 1.0f, "F2");
+            changed |= DrawSlider(4, ru ? "Отскок факелов" : "Torch Bounce", ref _state.TorchBounce, 0f, 3.0f, 1.0f, "F2");
+            changed |= DrawSlider(5, ru ? "Мульти-отскок" : "Multi-Bounce", ref _state.MultiBounce, 0f, 1.0f, 0.9f, "P0");
             GUILayout.EndVertical();
 
             GUILayout.Space(6f);
@@ -248,10 +236,9 @@ namespace TSVoxelGI
             GUILayout.EndHorizontal();
 
             GUILayout.Space(4f);
-            bool dumpBusy = _state.DiagRecording;
-            string dumpLabel = GetDumpButtonLabel(ru, dumpBusy, _state.DiagTraceFrame, _state.DiagTraceTotal);
-            if (GUILayout.Button(dumpLabel, dumpBusy ? _btnAccentStyle : _btnStyle, GUILayout.Height(24f)) && !dumpBusy)
-                _onDumpDiagnostics?.Invoke();
+            string measure = _state.Measuring ? (ru ? "Идёт замер..." : "Measuring...") : (ru ? "Проверить мерцание (10 с)" : "Check for flicker (10 s)");
+            if (GUILayout.Button(measure, _state.Measuring ? _btnAccentStyle : _btnStyle, GUILayout.Height(24f)) && !_state.Measuring)
+                _onMeasure?.Invoke();
             GUILayout.EndVertical();
 
             GUILayout.Space(6f);
@@ -293,7 +280,7 @@ namespace TSVoxelGI
                 changed |= DrawFloatChip("2.0", 2.0f, ref _state.ProbeSpacing);
                 GUILayout.EndHorizontal();
 
-                int maxRad = GiState.MaxRadiusForSpacing(_state.ProbeSpacing);
+                int maxRad = GiState.MaxRadius(_state.ProbeSpacing);
                 if (_state.GiRadius > maxRad)
                 {
                     _state.GiRadius = maxRad;
@@ -301,7 +288,7 @@ namespace TSVoxelGI
                 }
                 changed |= DrawRadiusSlider(ru ? "Радиус GI (м)" : "GI Radius (m)", ref _state.GiRadius, maxRad);
 
-                changed |= DrawSlider(6, ru ? "Стабильность" : "Stability", ref _state.Hysteresis, 0.60f, 0.97f, 0.97f, "F2");
+                changed |= DrawSlider(6, ru ? "Стабильность" : "Stability", ref _state.Stability, 0.60f, 0.97f, 0.97f, "F2");
                 changed |= DrawSlider(7, ru ? "Normal Bias" : "Normal Bias", ref _state.NormalBias, 0.05f, 1.00f, 0.22f, "F2");
                 changed |= DrawSlider(8, ru ? "View Bias" : "View Bias", ref _state.ViewBias, 0.0f, 0.80f, 0.16f, "F2");
 
@@ -317,11 +304,11 @@ namespace TSVoxelGI
                 }
                 GUILayout.Space(4f);
                 string cacheLabel = ru
-                    ? (_state.GBufferAlbedoFeedback ? "Кэш экрана: ВКЛ" : "Кэш экрана: ВЫКЛ")
-                    : (_state.GBufferAlbedoFeedback ? "Screen Cache: ON" : "Screen Cache: OFF");
-                if (GUILayout.Button(cacheLabel, _state.GBufferAlbedoFeedback ? _btnAccentStyle : _btnStyle, GUILayout.Height(22f)))
+                    ? (_state.ScreenColors ? "Цвета с экрана: ВКЛ" : "Цвета с экрана: ВЫКЛ")
+                    : (_state.ScreenColors ? "Screen Colors: ON" : "Screen Colors: OFF");
+                if (GUILayout.Button(cacheLabel, _state.ScreenColors ? _btnAccentStyle : _btnStyle, GUILayout.Height(22f)))
                 {
-                    _state.GBufferAlbedoFeedback = !_state.GBufferAlbedoFeedback;
+                    _state.ScreenColors = !_state.ScreenColors;
                     changed = true;
                 }
                 GUILayout.EndHorizontal();
@@ -332,8 +319,8 @@ namespace TSVoxelGI
 
             // Telemetry footer (cached, zero steady-state GC allocations)
             GUILayout.Space(5f);
-            if (!string.IsNullOrEmpty(_state.DiagStatusMessage) && Time.unscaledTime <= _state.DiagStatusUntil)
-                GUILayout.Label(_state.DiagStatusMessage, _headerStyle);
+            if (!string.IsNullOrEmpty(_state.Message) && Time.unscaledTime <= _state.MessageUntil)
+                GUILayout.Label(_state.Message, _headerStyle);
             GUILayout.Label(GetFormattedStats(ru), _mutedStyle);
             GUILayout.Label(ru ? "ПКМ по ползунку — сброс | Esc — закрыть" : "RMB on slider = reset | Esc = close", _mutedStyle);
 
@@ -350,82 +337,31 @@ namespace TSVoxelGI
                 _state.DebugView = mode;
         }
 
-        private string GetDumpButtonLabel(bool ru, bool recording, int frame, int total)
-        {
-            if (_lastDumpBtnRu == ru && _lastDumpBtnRec == recording && _lastDumpBtnFrame == frame && !string.IsNullOrEmpty(_cachedDumpBtnLabel))
-                return _cachedDumpBtnLabel;
-
-            _lastDumpBtnRu = ru;
-            _lastDumpBtnRec = recording;
-            _lastDumpBtnFrame = frame;
-            if (recording)
-            {
-                _cachedDumpBtnLabel = ru
-                    ? $"Запись трассы... ({frame}/{total})"
-                    : $"Recording trace... ({frame}/{total})";
-            }
-            else
-            {
-                _cachedDumpBtnLabel = ru
-                    ? "Дамп диагностики (Ctrl+Shift+F9)"
-                    : "Dump Diagnostics (Ctrl+Shift+F9)";
-            }
-            return _cachedDumpBtnLabel;
-        }
-
         private string GetFormattedStats(bool ru)
         {
-            if (_statsInit &&
-                _lastStatsRu == ru &&
-                _lastStatsKind == _state.StatusKind &&
-                _lastProbes == _state.ActiveProbeCount && _lastRadius == _state.ActiveRadius &&
-                _lastBudget == _state.ProbesPerFrame &&
-                _lastStatsZones == _state.VoxelizedZoneCount &&
-                _lastStatsTotalLights == _state.TotalActiveLights &&
-                _lastStatsNatLights == _state.NativeLightCount &&
-                _lastStatsScnLights == _state.SceneLightCount &&
-                _lastStatsDlLights == _state.DynamicLightCount)
-            {
-                return _cachedStats;
-            }
-
-            _statsInit = true;
-            _lastStatsRu = ru;
-            _lastStatsKind = _state.StatusKind;
-            _lastProbes = _state.ActiveProbeCount;
-            _lastRadius = _state.ActiveRadius;
-            _lastBudget = _state.ProbesPerFrame;
-            _lastStatsZones = _state.VoxelizedZoneCount;
-            _lastStatsTotalLights = _state.TotalActiveLights;
-            _lastStatsNatLights = _state.NativeLightCount;
-            _lastStatsScnLights = _state.SceneLightCount;
-            _lastStatsDlLights = _state.DynamicLightCount;
-
-            string statusText = GetLocalizedStatus(_state.StatusKind, ru);
-            _cachedStats = ru
-                ? $"{statusText} | Зон {_lastStatsZones} | Свет {_lastStatsTotalLights} (Нат {_lastStatsNatLights} Сц {_lastStatsScnLights} DL {_lastStatsDlLights})"
-                : $"{statusText} | Zones {_lastStatsZones} | Lights {_lastStatsTotalLights} (Nat {_lastStatsNatLights} Scn {_lastStatsScnLights} DL {_lastStatsDlLights})";
-            if (_lastProbes > 0 && _lastBudget > 0)
-            {
-                int frames = (_lastProbes + _lastBudget - 1) / _lastBudget;
-                _cachedStats += ru
-                    ? $"\n{_lastProbes} проб | Радиус {_lastRadius} м | Цикл ~{frames} кадр."
-                    : $"\n{_lastProbes} probes | Radius {_lastRadius} m | Cycle ~{frames} frames";
-            }
-            return _cachedStats;
+            if (Time.unscaledTime < _nextStats) return _stats;
+            _nextStats = Time.unscaledTime + 0.5f;
+            _stats = GetLocalizedStatus(_state.Status, ru);
+            if (_state.Status != GiStatusKind.Active) return _stats;
+            int lights = _state.NativeLights + _state.SceneLights + _state.DynamicLights;
+            _stats += ru
+                ? $" | Зон {_state.Zones} | Света {lights}\n{_state.VisibleProbes} проб на экране из {_state.Probes} | Радиус {_state.ActiveRadius} м"
+                : $" | Zones {_state.Zones} | Lights {lights}\n{_state.VisibleProbes} probes on screen of {_state.Probes} | Radius {_state.ActiveRadius} m";
+            if (_state.DroppedLights > 0) _stats += ru ? $"\nСверх лимита света: {_state.DroppedLights}" : $"\nLights over the limit: {_state.DroppedLights}";
+            return _stats;
         }
 
         private static string GetLocalizedStatus(GiStatusKind kind, bool ru)
         {
             switch (kind)
             {
-                case GiStatusKind.ShaderInitFailed: return ru ? "Ошибка шейдера" : "Shader Init Failed";
+                case GiStatusKind.Failed: return ru ? "Ошибка, см. журнал" : "Failed, see the log";
                 case GiStatusKind.Disabled: return ru ? "Выключен" : "Disabled";
                 case GiStatusKind.WaitingForBoard: return ru ? "Ожидание доски" : "Waiting for board";
                 case GiStatusKind.RequiresDeferred: return ru ? "Нужен Deferred" : "Requires Deferred";
                 case GiStatusKind.Voxelizing: return ru ? "Вокселизация..." : "Voxelizing...";
                 case GiStatusKind.Active: return ru ? "Активен" : "Active";
-                default: return ru ? "Ожидание" : "Idle";
+                default: return string.Empty;
             }
         }
 

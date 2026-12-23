@@ -1,98 +1,86 @@
 #pragma kernel CSClearVoxels
-#pragma kernel CSCopySurface
-#pragma kernel CSReprojectSurface
-#pragma kernel CSResolveAlbedo
+#pragma kernel CSCopyCells
+#pragma kernel CSShiftCells
+#pragma kernel CSResolveFeedback
 #pragma kernel CSCullToVoxelVolume
-#pragma kernel CSBuildCoarseGrid
+#pragma kernel CSMergeVoxels
 
 #include "TSVoxelGICommon.hlsl"
 
-// =============================================================================
-// 1. Clear Voxel Buffers & Reproject / Resolve Surface Cache
-// =============================================================================
 RWStructuredBuffer<uint> _TSVGI_VoxelBitsRW;
 RWStructuredBuffer<uint> _TSVGI_PreviousBits;
 RWStructuredBuffer<uint> _TSVGI_CoarseGridRW;
 RWStructuredBuffer<uint> _TSVGI_VoxelAlbedoRW;
+RWStructuredBuffer<uint> _TSVGI_VoxelEmissionRW;
+RWStructuredBuffer<uint> _TSVGI_ColorCandidates;
+RWStructuredBuffer<uint> _TSVGI_EmissionCandidates;
 
-StructuredBuffer<uint> _TSVGI_ReprojectSrc;
-RWStructuredBuffer<uint> _TSVGI_ReprojectDst;
+StructuredBuffer<uint> _TSVGI_ShiftSource;
+RWStructuredBuffer<uint> _TSVGI_ShiftTarget;
 
-int _TSVGI_ClearSurfaceCache;
-int _TSVGI_PruneEmptyCache;
-int4 _TSVGI_ReprojectShift; // xyz = integer voxel delta (newGridOrigin - oldGridOrigin) / voxelSize
-RWStructuredBuffer<uint> _TSVGI_FeedbackCandidates;
-RWStructuredBuffer<uint> _TSVGI_SurfaceLightRW;
+int _TSVGI_ForgetColors;
+int4 _TSVGI_VolumeShift;    // xyz = new origin - old origin, in voxels
 
 [numthreads(256, 1, 1)]
 void CSClearVoxels(uint3 id : SV_DispatchThreadID)
 {
-    uint idx = id.x;
-    if (idx < (TSVGI_VOXEL_COUNT / 32u))
+    uint i = id.x;
+    if (i < TSVGI_VOXEL_COUNT / 32u)
     {
-        _TSVGI_PreviousBits[idx] = _TSVGI_VoxelBitsRW[idx];
-        _TSVGI_VoxelBitsRW[idx] = 0u;
+        _TSVGI_PreviousBits[i] = _TSVGI_VoxelBitsRW[i];
+        _TSVGI_VoxelBitsRW[i] = 0u;
     }
-    if (idx < (TSVGI_COARSE_X * TSVGI_COARSE_Y * TSVGI_COARSE_Z))
-        _TSVGI_CoarseGridRW[idx] = 0u;
-    if (idx < TSVGI_VOXEL_COUNT)
-    {
-        if (_TSVGI_ClearSurfaceCache != 0) _TSVGI_VoxelAlbedoRW[idx] = 0u;
-        _TSVGI_FeedbackCandidates[idx] = 0u;
-        _TSVGI_SurfaceLightRW[idx] = 0u;
-    }
+    if (i < TSVGI_COARSE_X * TSVGI_COARSE_Y * TSVGI_COARSE_Z)
+        _TSVGI_CoarseGridRW[i] = 0u;
+    if (i >= TSVGI_VOXEL_COUNT) return;
+    _TSVGI_ColorCandidates[i] = 0u;
+    _TSVGI_EmissionCandidates[i] = 0u;
+    if (_TSVGI_ForgetColors == 0) return;
+    _TSVGI_VoxelAlbedoRW[i] = 0u;
+    _TSVGI_VoxelEmissionRW[i] = 0u;
 }
 
+// Moving the volume keeps what is known about cells that stay inside it.
 [numthreads(256, 1, 1)]
-void CSCopySurface(uint3 id : SV_DispatchThreadID)
+void CSCopyCells(uint3 id : SV_DispatchThreadID)
 {
-    uint idx = id.x;
-    if (idx < TSVGI_VOXEL_COUNT)
-        _TSVGI_ReprojectDst[idx] = _TSVGI_ReprojectSrc[idx];
+    if (id.x < TSVGI_VOXEL_COUNT) _TSVGI_ShiftTarget[id.x] = _TSVGI_ShiftSource[id.x];
 }
 
 [numthreads(8, 4, 8)]
-void CSReprojectSurface(uint3 id : SV_DispatchThreadID)
+void CSShiftCells(uint3 id : SV_DispatchThreadID)
 {
-    if (id.x >= TSVGI_VOXEL_X || id.y >= TSVGI_VOXEL_Y || id.z >= TSVGI_VOXEL_Z)
-        return;
-
-    int3 dstCell = int3(id);
-    int3 srcCell = dstCell + _TSVGI_ReprojectShift.xyz;
-    uint dstFlat = VoxelFlatIndex(dstCell);
-    uint val = 0u;
-    if (IsCellInBounds(srcCell))
-        val = _TSVGI_ReprojectSrc[VoxelFlatIndex(srcCell)];
-
-    _TSVGI_ReprojectDst[dstFlat] = val;
+    int3 from = int3(id) + _TSVGI_VolumeShift.xyz;
+    _TSVGI_ShiftTarget[VoxelFlatIndex(int3(id))] = IsCellInBounds(from) ? _TSVGI_ShiftSource[VoxelFlatIndex(from)] : 0u;
 }
 
+// Average the random screen samples of each cell over time.
 [numthreads(256, 1, 1)]
-void CSResolveAlbedo(uint3 id : SV_DispatchThreadID)
+void CSResolveFeedback(uint3 id : SV_DispatchThreadID)
 {
     uint i = id.x;
     if (i >= TSVGI_VOXEL_COUNT) return;
-    uint lamp = _TSVGI_SurfaceLightRW[i];
-    if (lamp != 0u)
+    uint color = _TSVGI_ColorCandidates[i];
+    if (color != 0u)
     {
-        // Age even if the surface is off-screen. No wrap or reappearance.
-        uint ttl = (lamp & 0x80000000u) != 0u ? 9u : (lamp >> 24u) - 1u;
-        _TSVGI_SurfaceLightRW[i] = ttl > 0u ? ((lamp & 0x00ffffffu) | (ttl << 24u)) : 0u;
+        _TSVGI_ColorCandidates[i] = 0u;
+        uint old = _TSVGI_VoxelAlbedoRW[i];
+        float rate = (old >> 24) == TSVGI_ALBEDO_SEEN ? 0.1 : 0.35;
+        _TSVGI_VoxelAlbedoRW[i] = PackColor(lerp(UnpackAlbedo(old), UnpackColor(color), rate), TSVGI_ALBEDO_SEEN);
     }
-    uint best = _TSVGI_FeedbackCandidates[i];
-    if (best == 0u) return;
-    // One thread owns each history entry. The previous raster pass reduced
-    // competing pixels by a stable key, independent of their execution order.
-    _TSVGI_FeedbackCandidates[i] = 0u;
-    uint prev = _TSVGI_VoxelAlbedoRW[i];
-    float rate = (prev >> 24) == 255u ? 0.25 : 0.65;
-    float3 next = lerp(UnpackAlbedo(prev), UnpackAlbedo(best), rate);
-    _TSVGI_VoxelAlbedoRW[i] = PackAlbedoConfidence(next, 255u);
+    uint emission = _TSVGI_EmissionCandidates[i];
+    if (emission != 0u)
+    {
+        _TSVGI_EmissionCandidates[i] = 0u;
+        uint old = _TSVGI_VoxelEmissionRW[i];
+        if (((old | emission) & 0x00ffffffu) != 0u)
+            _TSVGI_VoxelEmissionRW[i] = PackColor(lerp(UnpackColor(old), UnpackColor(emission), 0.1), old >> 24);
+    }
 }
 
-// =============================================================================
-// 2. TaleSpire ZoneGpuState.Cull -> Single-Pass Voxel Volume Indirect Args
-// =============================================================================
+// -----------------------------------------------------------------------------
+// TaleSpire's ZoneGpuState.Cull dispatches this kernel once per zone.
+// -----------------------------------------------------------------------------
 struct CullingWorkgroupData
 {
     uint Count;
@@ -199,57 +187,54 @@ void CSCullToVoxelVolume(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_Gr
     }
 }
 
-// =============================================================================
-// 3. Build 4x4x4 Coarse Occupancy Grid (48x16x48) & Prune Shifted Empty Air
-// =============================================================================
+// -----------------------------------------------------------------------------
+// Coarse 4x4x4 grid. Bit 0: something solid. Bit 1: occupancy changed since last time.
+// The raster pass left new colors in the candidate buffer. Colors learned from the
+// screen win over them, unless this block was edited.
+// -----------------------------------------------------------------------------
 StructuredBuffer<uint> _TSVGI_VoxelBitsRO;
 
 [numthreads(4, 4, 4)]
-void CSBuildCoarseGrid(uint3 coarseId : SV_DispatchThreadID)
+void CSMergeVoxels(uint3 id : SV_DispatchThreadID)
 {
-    if (coarseId.x >= TSVGI_COARSE_X || coarseId.y >= TSVGI_COARSE_Y || coarseId.z >= TSVGI_COARSE_Z)
-        return;
-
-    int3 baseCell = int3(coarseId) * 4;
-    // Bit 0 controls traversal. Bit 1 marks an actual edit, including a removed wall.
+    if (any(id >= uint3(TSVGI_COARSE_X, TSVGI_COARSE_Y, TSVGI_COARSE_Z))) return;
+    int3 base = int3(id) * 4;
+    int3 oldBase = base + _TSVGI_VolumeShift.xyz;   // the shift is a multiple of 4
+    bool known = IsCellInBounds(oldBase);
     uint flags = 0u;
-    // Both origins snap to four voxels, so an old nibble always fits one word.
-    int3 oldBase = baseCell + _TSVGI_ReprojectShift.xyz;
-    bool overlap = IsCellInBounds(oldBase);
-    bool pruneEmpty = (_TSVGI_PruneEmptyCache != 0);
+    uint row;
 
     [loop]
-    for (int dy = 0; dy < 4; ++dy)
+    for (row = 0u; row < 16u; ++row)
     {
-        [loop]
-        for (int dz = 0; dz < 4; ++dz)
-        {
-            // 4 contiguous X voxels live inside a single 32-bit word (since baseCell.x is multiple of 4)
-            uint flat0 = VoxelFlatIndex(int3(baseCell.x, baseCell.y + dy, baseCell.z + dz));
-            uint word = _TSVGI_VoxelBitsRO[flat0 >> 5];
-            uint nibble = (word >> (flat0 & 31u)) & 15u;
-            if (nibble != 0u)
-                flags |= 1u;
-            if (overlap)
-            {
-                uint oldIndex = VoxelFlatIndex(oldBase + int3(0, dy, dz));
-                uint previous = (_TSVGI_PreviousBits[oldIndex >> 5] >> (oldIndex & 31u)) & 15u;
-                if (previous != nibble) flags |= 2u;
-            }
-
-            if (pruneEmpty && nibble != 15u)
-            {
-                [unroll]
-                for (uint dx = 0u; dx < 4u; ++dx)
-                {
-                    if ((nibble & (1u << dx)) == 0u)
-                    {
-                        _TSVGI_VoxelAlbedoRW[flat0 + dx] = 0u;
-                    }
-                }
-            }
-        }
+        int3 offset = int3(0, row >> 2, row & 3u);
+        uint flat = VoxelFlatIndex(base + offset);
+        uint now = (_TSVGI_VoxelBitsRO[flat >> 5] >> (flat & 31u)) & 15u;
+        if (now != 0u) flags |= 1u;
+        if (!known) continue;
+        uint before = VoxelFlatIndex(oldBase + offset);
+        if (((_TSVGI_PreviousBits[before >> 5] >> (before & 31u)) & 15u) != now) flags |= 2u;
     }
 
-    _TSVGI_CoarseGridRW[CoarseFlatIndex(int3(coarseId))] = flags;
+    [loop]
+    for (row = 0u; row < 16u; ++row)
+    {
+        uint flat = VoxelFlatIndex(base + int3(0, row >> 2, row & 3u));
+        uint now = (_TSVGI_VoxelBitsRO[flat >> 5] >> (flat & 31u)) & 15u;
+        for (uint x = 0u; x < 4u; ++x)
+        {
+            uint i = flat + x;
+            bool solid = ((now >> x) & 1u) != 0u;
+            bool keep = solid && (flags & 2u) == 0u;
+            if (!keep || (_TSVGI_VoxelAlbedoRW[i] >> 24) != TSVGI_ALBEDO_SEEN)
+                _TSVGI_VoxelAlbedoRW[i] = solid ? _TSVGI_ColorCandidates[i] : 0u;
+            // The raster pass left the coverage where emission samples go later.
+            uint seen = _TSVGI_EmissionCandidates[i];
+            uint covered = solid ? max(countbits(seen & 0xFu), max(countbits(seen & 0xF0u), countbits(seen & 0xF00u))) : 0u;
+            _TSVGI_VoxelEmissionRW[i] = (keep ? _TSVGI_VoxelEmissionRW[i] & 0x00ffffffu : 0u) | ((covered * 255u / 4u) << 24);
+            _TSVGI_ColorCandidates[i] = 0u;
+            _TSVGI_EmissionCandidates[i] = 0u;
+        }
+    }
+    _TSVGI_CoarseGridRW[CoarseFlatIndex(int3(id))] = flags;
 }

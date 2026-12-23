@@ -1,7 +1,7 @@
 #ifndef TSVOXELGI_COMMON_HLSL
 #define TSVOXELGI_COMMON_HLSL
 
-// Enlarged v0.3.0 volume: 192x64x192 @ 0.5m = 96m x 32m x 96m voxels
+// Voxel volume: 192x64x192 cells of 0.5 m. Must match VoxelVolume.cs.
 #define TSVGI_VOXEL_X 192
 #define TSVGI_VOXEL_Y 64
 #define TSVGI_VOXEL_Z 192
@@ -11,41 +11,48 @@
 #define TSVGI_COARSE_Y 16
 #define TSVGI_COARSE_Z 48
 
-// Probe grid dimensions (ProbeX, ProbeY, ProbeZ) and atlas layout (ProbesPerRow, ProbeRows)
-// are driven dynamically via uniforms so GI Radius (16..40m) and vertical height scale cleanly.
+// Octahedral tiles, one border texel on each side.
 #define TSVGI_IRR_INNER 6
 #define TSVGI_IRR_TILE 8
 #define TSVGI_DIST_INNER 14
 #define TSVGI_DIST_TILE 16
 
-// 8x2x8 spatial light cluster grid (up to 512 scene lights, 32 per 12x16x12m cell)
-#define TSVGI_CLUSTER_X 8
-#define TSVGI_CLUSTER_Y 2
-#define TSVGI_CLUSTER_Z 8
+// Light clusters over the voxel volume. Must match LightClusters.cs.
+#define TSVGI_CLUSTER_X 16
+#define TSVGI_CLUSTER_Y 4
+#define TSVGI_CLUSTER_Z 16
 #define TSVGI_CLUSTER_MAX_LIGHTS 32
 
+// Probe masks live in one buffer: visible, near geometry, needs a trace.
+#define TSVGI_MASK_WORDS 2816
+
 #define TSVGI_IRR_GAMMA 5.0
-#define TSVGI_PI 3.14159265359
 #define TSVGI_TWO_PI 6.28318530718
+
+// Probe state.w
+#define TSVGI_PROBE_OFF (-1.0)       // no open space around it, never shaded
+#define TSVGI_PROBE_NEW 0.25         // waits for its first trace, not shaded
+#define TSVGI_PROBE_RECHECK 1.0      // shaded, geometry around it changed
+#define TSVGI_PROBE_READY 2.0
 
 struct GiPointLight
 {
-    float4 PositionRange;   // xyz = world pos, w = range
-    float4 ColorIntensity;  // rgb = linear color, w = intensity
-    float4 DirectionCone;   // xyz = normalized spot dir, w = cos(halfAngle) or -2 for point light
+    float4 PositionRange;   // xyz = world position, w = range
+    float4 ColorIntensity;  // rgb = linear color, w = intensity. Negative w: TSDynamicLights falloff
+    float4 DirectionCone;   // xyz = spot direction, w = cos(half angle), or -2 for a point light
 };
 
 // -----------------------------------------------------------------------------
-// Voxel & cluster addressing
+// Voxels
 // -----------------------------------------------------------------------------
 uint VoxelFlatIndex(int3 cell)
 {
     return (uint)(cell.x + cell.z * TSVGI_VOXEL_X + cell.y * (TSVGI_VOXEL_X * TSVGI_VOXEL_Z));
 }
 
-uint CoarseFlatIndex(int3 coarseCell)
+uint CoarseFlatIndex(int3 cell)
 {
-    return (uint)(coarseCell.x + coarseCell.z * TSVGI_COARSE_X + coarseCell.y * (TSVGI_COARSE_X * TSVGI_COARSE_Z));
+    return (uint)(cell.x + cell.z * TSVGI_COARSE_X + cell.y * (TSVGI_COARSE_X * TSVGI_COARSE_Z));
 }
 
 uint LightClusterIndex(int3 c)
@@ -55,59 +62,40 @@ uint LightClusterIndex(int3 c)
 
 bool IsCellInBounds(int3 cell)
 {
-    return cell.x >= 0 && cell.x < TSVGI_VOXEL_X &&
-           cell.y >= 0 && cell.y < TSVGI_VOXEL_Y &&
-           cell.z >= 0 && cell.z < TSVGI_VOXEL_Z;
+    return all(cell >= 0) && all(cell < int3(TSVGI_VOXEL_X, TSVGI_VOXEL_Y, TSVGI_VOXEL_Z));
 }
 
-uint PackAlbedoConfidence(float3 linearColor, uint confidence)
+// 24-bit color with a gamma of 2 and a key in the top byte.
+// The key orders candidates in InterlockedMax, and tells where a stored color came from.
+#define TSVGI_ALBEDO_SEEN 255u
+#define TSVGI_EMISSION_RANGE 8.0
+
+uint PackColor(float3 color, uint key)
 {
-    float3 enc = sqrt(saturate(linearColor));
-    uint r = (uint)round(enc.r * 255.0);
-    uint g = (uint)round(enc.g * 255.0);
-    uint b = (uint)round(enc.b * 255.0);
-    uint a = min(confidence, 255u);
-    return (a << 24) | (b << 16) | (g << 8) | r;
+    uint3 c = (uint3)round(sqrt(saturate(color)) * 255.0);
+    return (min(key, 255u) << 24) | (c.b << 16) | (c.g << 8) | c.r;
 }
 
-// One 32-bit entry per voxel. Same-frame samples compete by perceptual luminance
-// (7-bit rank in bits 24..30). During resolve the priority byte becomes a countdown.
-// The low 24 bits always describe the same face and linear HDR value.
-uint SurfaceFace(float3 n)
+float3 UnpackColor(uint packed)
 {
-    float3 a = abs(n);
-    if (a.x >= max(a.y, a.z)) return n.x >= 0 ? 0u : 1u;
-    if (a.y >= a.z) return n.y >= 0 ? 2u : 3u;
-    return n.z >= 0 ? 4u : 5u;
-}
-
-uint PackSurfaceLight(float3 radiance, float3 normal, uint rank)
-{
-    uint3 rgb = (uint3)round(sqrt(saturate(radiance * 0.125)) * 127.0);
-    return 0x80000000u | (min(rank, 127u) << 24u) | (SurfaceFace(normal) << 21u)
-        | (rgb.b << 14u) | (rgb.g << 7u) | rgb.r;
-}
-
-float3 ReadSurfaceLight(uint packed, float3 face)
-{
-    if (packed == 0u || ((packed >> 21u) & 7u) != SurfaceFace(face)) return 0.0;
-    float3 enc = float3(packed & 127u, (packed >> 7u) & 127u, (packed >> 14u) & 127u) / 127.0;
-    return enc * enc * (8.0 * saturate(float(packed >> 24u) / 4.0));
+    float3 c = float3(packed & 255u, (packed >> 8) & 255u, (packed >> 16) & 255u) * (1.0 / 255.0);
+    return c * c;
 }
 
 float3 UnpackAlbedo(uint packed)
 {
-    if (packed == 0u)
-        return float3(0.28, 0.25, 0.22);
-    float3 enc = float3(
-        (float)(packed & 255u),
-        (float)((packed >> 8) & 255u),
-        (float)((packed >> 16) & 255u)) * (1.0 / 255.0);
-    return enc * enc;
+    return packed == 0u ? float3(0.28, 0.25, 0.22) : UnpackColor(packed);
+}
+
+// The key of an emission entry is the part of the cell that its mesh covers. A glowing candle
+// must not shine like a glowing block of half a metre.
+float3 UnpackEmission(uint packed)
+{
+    return UnpackColor(packed) * (TSVGI_EMISSION_RANGE * float(packed >> 24) / 255.0);
 }
 
 // -----------------------------------------------------------------------------
-// Octahedral mapping (Cigolle et al. 2014 / Majercik et al. 2019)
+// Octahedral mapping (Cigolle et al. 2014)
 // -----------------------------------------------------------------------------
 float2 SignNotZero(float2 v)
 {
@@ -116,11 +104,8 @@ float2 SignNotZero(float2 v)
 
 float2 OctEncode(float3 v)
 {
-    float l1 = abs(v.x) + abs(v.y) + abs(v.z);
-    float2 p = v.xy * rcp(max(l1, 1e-6));
-    if (v.z <= 0.0)
-        p = (1.0 - abs(p.yx)) * SignNotZero(p);
-    return p;
+    float2 p = v.xy * rcp(max(abs(v.x) + abs(v.y) + abs(v.z), 1e-6));
+    return v.z <= 0.0 ? (1.0 - abs(p.yx)) * SignNotZero(p) : p;
 }
 
 float3 OctDecode(float2 p)
@@ -131,41 +116,39 @@ float3 OctDecode(float2 p)
     return normalize(v);
 }
 
-float2 InteriorTexelToOct(uint2 localCoord, uint innerSize)
+float2 InteriorTexelToOct(float2 texel, uint innerSize)
 {
-    return (((float2(localCoord) - 0.5) / float(innerSize)) * 2.0) - 1.0;
+    return (texel - 0.5) / float(innerSize) * 2.0 - 1.0;
 }
 
-uint2 OctBorderSource(uint2 localCoord, uint innerSize)
+uint2 OctBorderSource(uint2 texel, uint innerSize)
 {
-    uint M = innerSize + 1u;
-    bool left   = (localCoord.x == 0u);
-    bool right  = (localCoord.x == M);
-    bool bottom = (localCoord.y == 0u);
-    bool top    = (localCoord.y == M);
-
-    if (left  && bottom) return uint2(innerSize, innerSize);
-    if (right && bottom) return uint2(1u, innerSize);
-    if (left  && top)    return uint2(innerSize, 1u);
-    if (right && top)    return uint2(1u, 1u);
-
-    if (left)   return uint2(1u, M - localCoord.y);
-    if (right)  return uint2(innerSize, M - localCoord.y);
-    if (bottom) return uint2(M - localCoord.x, 1u);
-    return uint2(M - localCoord.x, innerSize);
+    uint last = innerSize + 1u;
+    bool edgeX = texel.x == 0u || texel.x == last;
+    bool edgeY = texel.y == 0u || texel.y == last;
+    if (edgeX && edgeY)
+        return uint2(texel.x == 0u ? innerSize : 1u, texel.y == 0u ? innerSize : 1u);
+    if (edgeX)
+        return uint2(texel.x == 0u ? 1u : innerSize, last - texel.y);
+    return uint2(last - texel.x, texel.y == 0u ? 1u : innerSize);
 }
 
 float3 SphericalFibonacci(uint i, uint n)
 {
-    const float PHI = 1.6180339887498948;
     float z = 1.0 - (2.0 * float(i) + 1.0) / float(n);
     float r = sqrt(max(0.0, 1.0 - z * z));
-    float theta = TSVGI_TWO_PI * frac(float(i) / PHI);
+    float theta = TSVGI_TWO_PI * frac(float(i) * 0.6180339887498949);
     return float3(cos(theta) * r, sin(theta) * r, z);
 }
 
+float3 RotateByQuaternion(float3 v, float4 q)
+{
+    float3 t = 2.0 * cross(q.xyz, v);
+    return v + q.w * t + cross(q.xyz, t);
+}
+
 // -----------------------------------------------------------------------------
-// Probe grid toroidal storage mapping
+// Probe grid. Slots are toroidal, so scrolling does not move data.
 // -----------------------------------------------------------------------------
 int3 ToroidalMod(int3 coord, int3 dims)
 {
@@ -173,150 +156,114 @@ int3 ToroidalMod(int3 coord, int3 dims)
     return coord + int3(coord < 0) * dims - int3(coord >= dims) * dims;
 }
 
-uint StorageCoordToProbeIndex(int3 sc, int3 probeCounts)
+uint StorageCoordToProbeIndex(int3 sc, int3 dims)
 {
-    return (uint)(sc.x + sc.z * probeCounts.x + sc.y * (probeCounts.x * probeCounts.z));
+    return (uint)(sc.x + sc.z * dims.x + sc.y * (dims.x * dims.z));
 }
 
-int3 ProbeIndexToStorageCoord(uint idx, int3 probeCounts)
+int3 ProbeIndexToStorageCoord(uint idx, int3 dims)
 {
-    uint px = (uint)probeCounts.x;
-    uint plane = px * (uint)probeCounts.z;
-    int y = (int)(idx / plane);
-    uint rem = idx - (uint)y * plane;
-    int z = (int)(rem / px);
-    int x = (int)(rem - (uint)z * px);
-    return int3(x, y, z);
+    uint px = (uint)dims.x;
+    uint plane = px * (uint)dims.z;
+    uint y = idx / plane;
+    uint rem = idx - y * plane;
+    uint z = rem / px;
+    return int3(rem - z * px, y, z);
 }
 
-uint2 ProbeIndexToAtlasTile(uint probeIdx, uint probesPerRow)
+uint2 ProbeIndexToAtlasTile(uint probe, uint perRow)
 {
-    uint ty = probeIdx / probesPerRow;
-    uint tx = probeIdx - ty * probesPerRow;
-    return uint2(tx, ty);
+    uint row = probe / perRow;
+    return uint2(probe - row * perRow, row);
 }
 
-float2 ProbeIrradianceUV(uint probeIdx, float3 dir, uint probesPerRow, float2 irrInvSize)
+float2 ProbeTileUV(uint probe, float3 dir, uint perRow, uint tile, uint inner, float2 invSize)
 {
-    uint2 tile = ProbeIndexToAtlasTile(probeIdx, probesPerRow);
-    float2 oct = OctEncode(dir / max(length(dir), 1e-6));
-    float2 texel = float2(tile * TSVGI_IRR_TILE) + 1.0 + (oct * 0.5 + 0.5) * float(TSVGI_IRR_INNER);
-    return texel * irrInvSize;
+    float2 texel = float2(ProbeIndexToAtlasTile(probe, perRow) * tile) + 1.0 + (OctEncode(dir) * 0.5 + 0.5) * float(inner);
+    return texel * invSize;
 }
 
-float2 ProbeDistanceUV(uint probeIdx, float3 dir, uint probesPerRow, float2 distInvSize)
+float3 EvalAnalyticalAmbient(float3 n, float3 sky, float3 equator, float3 ground)
 {
-    uint2 tile = ProbeIndexToAtlasTile(probeIdx, probesPerRow);
-    float2 oct = OctEncode(dir / max(length(dir), 1e-6));
-    float2 texel = float2(tile * TSVGI_DIST_TILE) + 1.0 + (oct * 0.5 + 0.5) * float(TSVGI_DIST_INNER);
-    return texel * distInvSize;
+    return n.y >= 0.0 ? lerp(equator, sky, saturate(n.y)) : lerp(equator, ground, saturate(-n.y));
 }
 
-float3 EvalAnalyticalAmbient(float3 N, float3 skyCol, float3 eqCol, float3 gndCol)
+// Offset of a shading point off its surface, limited by the probe spacing.
+float3 SurfaceBias(float3 n, float3 v, float normalBias, float viewBias, float spacing)
 {
-    float ny = clamp(N.y, -1.0, 1.0);
-    return ny >= 0.0 ? lerp(eqCol, skyCol, ny) : lerp(eqCol, gndCol, -ny);
+    float3 bias = n * min(normalBias, spacing * 0.28) + v * min(viewBias, spacing * 0.25);
+    float len = length(bias);
+    float limit = min(spacing * 0.38, 0.65);
+    return len > limit ? bias * (limit * rcp(len)) : bias;
 }
 
 // -----------------------------------------------------------------------------
-// DDGI Volume Sampling (Majercik et al. 2019/2021 + NVIDIA RTXGI Chebyshev)
-// state.w conventions:
-//   < 0.0  : confirmed trapped/inactive inside solid wall or hollow cavity (resolved, skipped)
-//   0.25   : freshly scrolled, waiting for first trace (untraced, skipped -> zero pop-in!)
-//   >= 1.0 : traced valid probe
+// Irradiance from the eight probes around a point (Majercik et al. 2019, 2021)
+// confidence: 1 = probe light, 0 = no probe has been traced here yet.
 // -----------------------------------------------------------------------------
 float3 DDGISampleIrradiance(
-    float3 worldPos,
-    float3 biasedPos,
-    float3 N_geo,
-    float3 N_shading,
-    float3 probeOrigin,
-    float3 probeSpacing,
-    int3 scrollOffset,
-    int3 probeCounts,
-    uint probesPerRow,
-    float4 atlasInvSize,
-    Texture2D<float4> irrAtlas,
-    Texture2D<float2> distAtlas,
-    SamplerState linearClamp,
-    StructuredBuffer<float4> probeStates,
-    out float validConfidence)
+    float3 worldPos, float3 biasedPos, float3 surfaceNormal, float3 lookupNormal,
+    float3 probeOrigin, float3 probeSpacing, int3 scrollOffset, int3 dims, uint perRow, float4 atlasInvSize,
+    Texture2D<float4> irrAtlas, Texture2D<float2> distAtlas, SamplerState linearClamp,
+    StructuredBuffer<float4> probeStates, out float confidence)
 {
-    float3 relPos = (biasedPos - probeOrigin) / probeSpacing;
-    int3 baseCoord = clamp(int3(floor(relPos)), int3(0, 0, 0), probeCounts - 2);
-    float3 alpha = saturate(relPos - float3(baseCoord));
+    float3 rel = (biasedPos - probeOrigin) / probeSpacing;
+    int3 base = clamp(int3(floor(rel)), int3(0, 0, 0), dims - 2);
+    float3 alpha = saturate(rel - float3(base));
 
-    float3 sumIrr = float3(0.0, 0.0, 0.0);
-    float sumWeight = 0.0;
-    float readySum = 0.0;
+    float3 seen = 0.0, near = 0.0;
+    float seenWeight = 0.0, nearWeight = 0.0, known = 0.0;
 
     [unroll]
     for (int i = 0; i < 8; ++i)
     {
-        int3 offset = int3(i & 1, (i >> 1) & 1, (i >> 2) & 1);
-        int3 gridCoord = baseCoord + offset;
+        int3 corner = int3(i & 1, (i >> 1) & 1, (i >> 2) & 1);
+        int3 grid = base + corner;
+        uint probe = StorageCoordToProbeIndex(ToroidalMod(grid + scrollOffset, dims), dims);
+        float3 tri = lerp(1.0 - alpha, alpha, float3(corner));
+        float trilinear = max(0.001, tri.x * tri.y * tri.z);
 
-        int3 storageCoord = ToroidalMod(gridCoord + scrollOffset, probeCounts);
-        uint probeIdx = StorageCoordToProbeIndex(storageCoord, probeCounts);
+        float4 state = probeStates[probe];
+        if (state.w >= 0.0 && state.w < 0.8) continue;
+        known += trilinear;
+        if (state.w < 0.0) continue;
 
-        float3 tri = lerp(1.0 - alpha, alpha, float3(offset));
-        float trilinearWeight = max(0.001, tri.x * tri.y * tri.z);
+        float3 probePos = probeOrigin + float3(grid) * probeSpacing + state.xyz;
+        float3 toProbe = probePos - worldPos;
+        // Probes behind the surface see the other side of the wall.
+        float facing = dot(toProbe, surfaceNormal) * rcp(max(length(toProbe), 1e-5));
+        float wrap = saturate(facing * 0.5 + 0.5);
+        float weight = wrap * wrap + 0.02;
 
-        float4 pState = probeStates[probeIdx];
-        if (pState.w < 0.0)
+        float3 fromProbe = biasedPos - probePos;
+        float distance = length(fromProbe);
+        float2 moments = distAtlas.SampleLevel(linearClamp,
+            ProbeTileUV(probe, fromProbe * rcp(max(distance, 1e-5)), perRow, TSVGI_DIST_TILE, TSVGI_DIST_INNER, atlasInvSize.zw), 0);
+        float visible = 1.0;
+        if (distance > moments.x)
         {
-            // Confirmed inactive wall/cavity probes are resolved: preserve readySum in corners
-            readySum += trilinearWeight;
-            continue;
+            float variance = max(moments.y - moments.x * moments.x, 0.0025);
+            float excess = distance - moments.x;
+            visible = variance * rcp(variance + excess * excess);
+            visible *= visible * visible;
         }
-        if (pState.w < 0.8) continue;
-        readySum += trilinearWeight;
 
-        float3 probePos = probeOrigin + float3(gridCoord) * probeSpacing + pState.xyz;
+        float3 irr = max(irrAtlas.SampleLevel(linearClamp,
+            ProbeTileUV(probe, lookupNormal, perRow, TSVGI_IRR_TILE, TSVGI_IRR_INNER, atlasInvSize.xy), 0).rgb, 0.0);
+        irr = irr * irr * irr * irr * irr;  // TSVGI_IRR_GAMMA
 
-        float3 toProbeUnbiased = probePos - worldPos;
-        float unbiasedDist = length(toProbeUnbiased);
-        float3 dirToProbeUnbiased = toProbeUnbiased * rcp(max(unbiasedDist, 1e-5));
-        float facing = dot(dirToProbeUnbiased, N_geo);
-        float wrap = (facing + 1.0) * 0.5;
-        float weight = (wrap * wrap) + 0.2;
-
-        float3 biasedToProbe = probePos - biasedPos;
-        float distToProbe = length(biasedToProbe);
-        float3 dirFromProbe = -biasedToProbe * rcp(max(distToProbe, 1e-5));
-
-        float2 distMoments = distAtlas.SampleLevel(linearClamp, ProbeDistanceUV(probeIdx, dirFromProbe, probesPerRow, atlasInvSize.zw), 0).rg;
-        float chebyshev = 1.0;
-        if (distToProbe > distMoments.x)
-        {
-            float variance = max(abs(distMoments.x * distMoments.x - distMoments.y), 0.0025);
-            float diff = distToProbe - distMoments.x;
-            chebyshev = variance / (variance + diff * diff);
-            chebyshev = max(chebyshev * chebyshev * chebyshev, 0.0);
-        }
-        weight *= max(0.05, chebyshev);
-
-        weight = max(1e-6, weight);
-        const float crushThreshold = 0.2;
-        if (weight < crushThreshold)
-            weight *= (weight * weight) * (1.0 / (crushThreshold * crushThreshold));
-
-        weight *= trilinearWeight;
-
-        float3 irr = irrAtlas.SampleLevel(linearClamp, ProbeIrradianceUV(probeIdx, N_shading, probesPerRow, atlasInvSize.xy), 0).rgb;
-        irr = pow(max(irr, 0.0), TSVGI_IRR_GAMMA * 0.5);
-
-        sumIrr += irr * weight;
-        sumWeight += weight;
+        near += irr * (trilinear * weight);
+        nearWeight += trilinear * weight;
+        weight *= trilinear * visible;
+        seen += irr * weight;
+        seenWeight += weight;
     }
 
-    // If all 8 surrounding probes are inactive (sumWeight == 0), fall back cleanly to vanilla ambient.
-    validConfidence = saturate(readySum * 2.0) * step(1e-6, sumWeight);
-    float3 result = sumIrr * rcp(max(sumWeight, 1e-6));
-    result *= result;
-    // Wall-leak guard alongside RTXGI 0.05 Chebyshev floor: open surfaces have sumWeight >> 0.002,
-    // while dark rooms with inactive indoor probes will not normalize an occluded ~2.5e-5 outdoor probe.
-    result *= smoothstep(0.0, 0.002, sumWeight);
+    confidence = saturate(known * 2.0) * step(1e-6, nearWeight);
+    // In a gap that no probe can see, use the darker neighbours instead of black.
+    float trust = smoothstep(0.0, 0.004, seenWeight);
+    float3 fallback = near * rcp(max(nearWeight, 1e-6)) * 0.25;
+    float3 result = lerp(fallback, seen * rcp(max(seenWeight, 1e-6)), trust);
     return result;
 }
 
