@@ -1,6 +1,9 @@
 param(
     [switch]$RebuildShader,
-    [switch]$SkipGale
+    [switch]$SkipTests,     # only skips the GPU tests; a changed shader is always tested
+    [switch]$SkipGale,
+    [string]$ProfileName = 'ModDevMain',
+    [string]$GaleExe = 'C:\Program Files\Gale\gale.exe'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -11,201 +14,138 @@ $Root = $PSScriptRoot
 $ModName = 'TSVoxelGI'
 $Csproj = Join-Path $Root "$ModName.csproj"
 $ManifestPath = Join-Path $Root 'package\manifest.json'
-$PluginCs = Join-Path $Root 'src\GiPlugin.cs'
-$BundleOut = Join-Path $Root 'shader\tsvoxelgi.bundle'
+$Bundle = Join-Path $Root 'shader\tsvoxelgi.bundle'
+$Stamp = "$Bundle.sha256"
+$Shaders = 'TSVoxelGICommon.hlsl', 'TSVoxelGIScreen.hlsl', 'TSVoxelGIRaster.hlsl', 'TSVoxelGI.shader',
+    'TSVoxelGIVoxel.compute', 'TSVoxelGIDDGI.compute'
+# The renderer without the parts that need the game. Tests run exactly this code.
+$Core = 'GiMath.cs', 'GiUtil.cs', 'GiState.cs', 'ProbeScheduler.cs', 'LightScene.cs', 'VoxelVolume.cs', 'GiRenderer.cs'
 
-# 1. Verify version single-source
-[xml]$projXml = Get-Content -LiteralPath $Csproj -Raw
-$Version = $projXml.Project.PropertyGroup.Version | Where-Object { $_ } | Select-Object -First 1
-$manifest = Get-Content -LiteralPath $ManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
-$pluginText = Get-Content -LiteralPath $PluginCs -Raw -Encoding UTF8
-if ($pluginText -notmatch 'PluginVersion\s*=\s*"([^"]+)"') { throw 'Could not parse PluginVersion.' }
-$pluginVer = $Matches[1]
-if ($Version -ne $manifest.version_number -or $Version -ne $pluginVer) {
-    throw "Version mismatch: csproj=$Version, manifest=$($manifest.version_number), plugin=$pluginVer"
+# 1. One version everywhere
+$Manifest = Get-Content -LiteralPath $ManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+$Version = $Manifest.version_number
+[xml]$Project = Get-Content -LiteralPath $Csproj -Raw
+$ProjectVersion = $Project.Project.PropertyGroup.Version | Where-Object { $_ } | Select-Object -First 1
+$Plugin = Get-Content -LiteralPath (Join-Path $Root 'src\GiPlugin.cs') -Raw -Encoding UTF8
+if ($Version -ne $ProjectVersion -or $Plugin -notmatch ('PluginVersion = "' + [regex]::Escape($Version) + '"')) {
+    throw "Version mismatch: manifest $Version, csproj $ProjectVersion, or PluginVersion in GiPlugin.cs."
 }
-Write-Host "Building $ModName v$Version..." -ForegroundColor Cyan
-
-# 2. Build shader AssetBundle if missing, stale, or requested
-$shaderSources = @(
-    (Join-Path $Root 'shader\TSVoxelGICommon.hlsl'),
-    (Join-Path $Root 'shader\TSVoxelGIVoxel.compute'),
-    (Join-Path $Root 'shader\TSVoxelGIDDGI.compute'),
-    (Join-Path $Root 'shader\TSVoxelGI.shader'),
-    (Join-Path $Root 'shader\BuildVoxelGiShader.cs'),
-    (Join-Path $Root 'src\GiMath.cs'),
-    (Join-Path $Root 'tests\VoxelRegression.cs')
-)
-$shaderStale = -not (Test-Path -LiteralPath $BundleOut)
-if (-not $shaderStale) {
-    $bundleTime = (Get-Item -LiteralPath $BundleOut).LastWriteTimeUtc
-    foreach ($src in $shaderSources) {
-        if ((Test-Path -LiteralPath $src) -and ((Get-Item -LiteralPath $src).LastWriteTimeUtc -gt $bundleTime)) {
-            $shaderStale = $true
-            break
-        }
-    }
+if ($Manifest.name -cne $ModName -or $Manifest.description.Length -gt 250) { throw 'Check the name and description in manifest.json.' }
+if (!(Select-String -LiteralPath (Join-Path $Root 'CHANGELOG.md') -Pattern "^## v$([regex]::Escape($Version))$" -Quiet)) {
+    throw "CHANGELOG.md has no entry for v$Version."
 }
+Write-Host "Building $ModName v$Version" -ForegroundColor Cyan
 
-if ($RebuildShader -or $shaderStale) {
-    $unityDirs = Get-ChildItem 'C:\Program Files\Unity\Hub\Editor' -Directory -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -like '2021.3.*' } |
-        Sort-Object Name -Descending
-
-    $unityExe = $null
-    $playerDll = Join-Path "${env:ProgramFiles(x86)}" 'Steam\steamapps\common\TaleSpire\UnityPlayer.dll'
-    if (Test-Path -LiteralPath $playerDll) {
-        $fileVer = (Get-Item -LiteralPath $playerDll).VersionInfo.FileVersion
-        if ($fileVer -match '^(\d+\.\d+\.\d+)') {
-            $exactPrefix = $Matches[1]
-            $unityExe = $unityDirs |
-                Where-Object { $_.Name -like "$exactPrefix*" } |
-                ForEach-Object { Join-Path $_.FullName 'Editor\Unity.exe' } |
-                Where-Object { Test-Path $_ } |
-                Select-Object -First 1
-        }
-    }
-    if (-not $unityExe) {
-        $unityExe = $unityDirs |
-            ForEach-Object { Join-Path $_.FullName 'Editor\Unity.exe' } |
-            Where-Object { Test-Path $_ } |
-            Select-Object -First 1
-    }
-    if (-not $unityExe) { throw 'Unity 2021.3.x Editor not found in Unity Hub.' }
-
-    $tmpRoot = [IO.Path]::GetFullPath((Join-Path $Root 'obj'))
-    $tmpProj = Join-Path $tmpRoot ("ShaderBuild-" + [Guid]::NewGuid().ToString('N'))
-    New-Item -ItemType Directory -Path "$tmpProj/Assets/Editor","$tmpProj/Packages","$tmpProj/ProjectSettings" -Force | Out-Null
-    '{"dependencies":{"com.unity.modules.assetbundle":"1.0.0","com.unity.modules.physics":"1.0.0"}}' |
-        Set-Content -LiteralPath "$tmpProj/Packages/manifest.json" -Encoding ASCII
-    'm_EditorVersion: 2021.3.28f1' | Set-Content -LiteralPath "$tmpProj/ProjectSettings/ProjectVersion.txt" -Encoding ASCII
-    Copy-Item -LiteralPath "$Root/src/GiMath.cs" -Destination "$tmpProj/Assets/Editor"
-    Copy-Item -LiteralPath "$Root/tests/VoxelRegression.cs" -Destination "$tmpProj/Assets/Editor"
-    Copy-Item (Join-Path $Root 'shader\TSVoxelGICommon.hlsl') (Join-Path $tmpProj 'Assets\TSVoxelGICommon.hlsl')
-    Copy-Item (Join-Path $Root 'shader\TSVoxelGIVoxel.compute') (Join-Path $tmpProj 'Assets\TSVoxelGIVoxel.compute')
-    Copy-Item (Join-Path $Root 'shader\TSVoxelGIDDGI.compute') (Join-Path $tmpProj 'Assets\TSVoxelGIDDGI.compute')
-    Copy-Item (Join-Path $Root 'shader\TSVoxelGI.shader') (Join-Path $tmpProj 'Assets\TSVoxelGI.shader')
-    Copy-Item (Join-Path $Root 'shader\BuildVoxelGiShader.cs') (Join-Path $tmpProj 'Assets\Editor\BuildVoxelGiShader.cs')
-
-    $logFile = Join-Path $tmpProj 'unity-build.log'
-    Write-Host "Compiling shader AssetBundle with $unityExe..." -ForegroundColor Yellow
-    $p = Start-Process -FilePath $unityExe -ArgumentList @(
-        '-batchmode', '-force-d3d11', '-quit',
-        '-projectPath', "`"$tmpProj`"",
-        '-executeMethod', 'VoxelRegression.BuildAndRun',
-        '-logFile', "`"$logFile`""
-    ) -WindowStyle Hidden -PassThru
-    $p.WaitForExit()
-
-    $builtBundle = Join-Path $tmpProj 'Build\tsvoxelgi.bundle'
-    if ($p.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $builtBundle)) {
-        if (Test-Path -LiteralPath $logFile) {
-            Get-Content -LiteralPath $logFile -Tail 60 | Write-Host
-        }
-        throw "Unity shader bundle build failed (exit code $($p.ExitCode))."
-    }
-    $proof = Select-String -LiteralPath $logFile -Pattern '^REGRESS PASSED'
-    if (!$proof -or (Select-String -LiteralPath $logFile -Pattern 'Shader error|error CS|^Compute shader .*not set|Kernel at index .* is invalid|CommandBuffer: temporary render texture .*not found' -Quiet)) {
-        throw "Shader or regression test failure. See $logFile"
-    }
-    Select-String -LiteralPath $logFile -Pattern '^REGRESS ' | ForEach-Object { Write-Host $_.Line }
-    Copy-Item -LiteralPath $builtBundle -Destination $BundleOut -Force
-    $resolvedProject = (Resolve-Path -LiteralPath $tmpProj).Path
-    if ((Split-Path -Parent $resolvedProject) -ne $tmpRoot -or (Split-Path -Leaf $resolvedProject) -notmatch '^ShaderBuild-[a-f0-9]{32}$') {
-        throw 'Unexpected shader build directory.'
-    }
-    Remove-Item -LiteralPath $resolvedProject -Recurse -Force
-    Write-Host "Shader bundle built: $BundleOut" -ForegroundColor Green
-}
-
-# 3. Build Release DLL
-dotnet build $Csproj -c Release --nologo
-if ($LASTEXITCODE -ne 0) { throw 'dotnet build failed.' }
-$BuiltDll = Join-Path $Root "bin\Release\netstandard2.1\$ModName.dll"
-if (-not (Test-Path -LiteralPath $BuiltDll)) { throw "Built DLL not found: $BuiltDll" }
-
-# 4. Package ZIP
-$DistDir = Join-Path $Root 'dist'
-New-Item -ItemType Directory -Path $DistDir -Force | Out-Null
-$ZipPath = Join-Path $DistDir "$ModName-$Version.zip"
-if (Test-Path -LiteralPath $ZipPath) { Remove-Item -LiteralPath $ZipPath -Force }
-
-$IconPath = Join-Path $Root 'package\icon.png'
-
-$zip = [System.IO.Compression.ZipFile]::Open($ZipPath, [System.IO.Compression.ZipArchiveMode]::Create)
-try {
-    [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $ManifestPath, 'manifest.json') | Out-Null
-    [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, (Join-Path $Root 'README.md'), 'README.md') | Out-Null
-    [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, (Join-Path $Root 'LICENSE'), 'LICENSE') | Out-Null
-    [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, (Join-Path $Root 'THIRD-PARTY-NOTICES.md'), 'THIRD-PARTY-NOTICES.md') | Out-Null
-    [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, (Join-Path $Root 'CHANGELOG.md'), 'CHANGELOG.md') | Out-Null
-    if (Test-Path -LiteralPath $IconPath) {
-        [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $IconPath, 'icon.png') | Out-Null
-    }
-    [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $BuiltDll, "plugins/$ModName.dll") | Out-Null
-}
-finally {
-    $zip.Dispose()
-}
-Write-Host "Packaged: $ZipPath" -ForegroundColor Green
-
-# 5. Auto-install into Gale ModDevMain
-if (-not $SkipGale) {
-    $GameSlug = 'talespire'
-    $ProfileName = 'ModDevMain'
-    $GaleExe = 'C:\Program Files\Gale\gale.exe'
-    $GaleProfileDir = Join-Path $env:APPDATA "com.kesomannen.gale\talespire\profiles\$ProfileName"
-    $GalePluginsDir = Join-Path $GaleProfileDir 'BepInEx\plugins'
-
-    if (Get-Process -Name TaleSpire -ErrorAction SilentlyContinue) {
-        throw 'TaleSpire is running. Close it before importing the ZIP.'
-    }
-    $LegacyDir = Join-Path $GalePluginsDir "LocalDev-$ModName"
-    if (Test-Path -LiteralPath $LegacyDir) {
-        $legacy = Get-Item -LiteralPath $LegacyDir -Force
-        if (!$legacy.PSIsContainer -or $legacy.Parent.FullName -ne (Resolve-Path -LiteralPath $GalePluginsDir).Path -or
-            $legacy.Name -ne 'LocalDev-TSVoxelGI' -or ($legacy.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-            throw "Unexpected legacy directory $LegacyDir"
-        }
-        Remove-Item -LiteralPath $legacy.FullName -Recurse -Force
-    }
-
-    $galeRunning = $null -ne (Get-Process -Name 'gale' -ErrorAction SilentlyContinue)
-    $argList = @('--game', $GameSlug, '--profile', "`"$ProfileName`"", '--install', "`"$ZipPath`"")
-    if (-not $galeRunning) { $argList += '--no-gui' }
-
-    $proc = Start-Process -FilePath $GaleExe -ArgumentList ($argList -join ' ') -PassThru -WindowStyle Hidden
-    $InstalledDir = Join-Path $GalePluginsDir $ModName
-    $InstalledDll = Join-Path $InstalledDir "$ModName.dll"
-    $InstalledManifest = Join-Path $InstalledDir 'manifest.json'
-    $ExpectedHash = (Get-FileHash -LiteralPath $BuiltDll -Algorithm SHA256).Hash
-
-    $verified = $false
+# 2. Shader bundle and GPU tests. File times change on checkout, so compare contents.
+function Get-Stamp {
+    $sha = [Security.Cryptography.SHA256]::Create()
     try {
-        if (-not $galeRunning) {
-            if (-not $proc.WaitForExit(20000)) { throw 'Gale CLI timed out.' }
-            if ($proc.ExitCode -ne 0) { throw "Gale CLI exited with code $($proc.ExitCode)." }
-        }
-        for ($i = 0; $i -lt 60; $i++) {
-            if ((Test-Path -LiteralPath $InstalledDll) -and (Test-Path -LiteralPath $InstalledManifest)) {
-                $m = Get-Content -LiteralPath $InstalledManifest -Raw -Encoding UTF8 | ConvertFrom-Json
-                $h = (Get-FileHash -LiteralPath $InstalledDll -Algorithm SHA256 -ErrorAction SilentlyContinue).Hash
-                if ($m.version_number -eq $Version -and $h -eq $ExpectedHash) {
-                    $verified = $true
-                    break
-                }
-            }
-            Start-Sleep -Milliseconds 250
+        $lines = foreach ($name in $Shaders) {
+            $text = [IO.File]::ReadAllText((Join-Path $Root "shader\$name")).Replace("`r`n", "`n")
+            [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($text))).Replace('-', '') + "  $name"
         }
     }
-    finally {
-        if ($galeRunning -and -not $proc.HasExited) {
-            Start-Sleep -Milliseconds 400
-            try { $proc.Kill() } catch { }
-        }
-    }
-    if (-not $verified) {
-        throw "Gale profile '$ProfileName' did not update '$InstalledDll' to v$Version ($ExpectedHash)."
-    }
-    Write-Host "Installed and verified in Gale profile '$ProfileName' (SHA-256: $ExpectedHash)." -ForegroundColor Green
+    finally { $sha.Dispose() }
+    ($lines + ((Get-FileHash -LiteralPath $Bundle -Algorithm SHA256).Hash + '  tsvoxelgi.bundle')) -join "`n"
 }
+$Stale = $RebuildShader -or !(Test-Path -LiteralPath $Bundle) -or !(Test-Path -LiteralPath $Stamp) -or
+    [IO.File]::ReadAllText($Stamp).Replace("`r`n", "`n").Trim() -cne (Get-Stamp)
+
+if ($Stale -or !$SkipTests) {
+    $Unity = Get-ChildItem 'C:\Program Files\Unity\Hub\Editor' -Directory -ErrorAction SilentlyContinue |
+        Where-Object Name -like '2021.3.*' | Sort-Object Name -Descending |
+        ForEach-Object { Join-Path $_.FullName 'Editor\Unity.exe' } | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    if (!$Unity) { throw 'A Unity 2021.3 editor is needed for shaders and tests.' }
+    # The project stays in obj, so the next run skips the import.
+    $Lab = Join-Path $Root 'obj\UnityTests'
+    New-Item -ItemType Directory -Force -Path "$Lab\Assets\Editor", "$Lab\Packages", "$Lab\ProjectSettings" | Out-Null
+    [IO.File]::WriteAllText("$Lab\Packages\manifest.json", '{"dependencies":{"com.unity.modules.assetbundle":"1.0.0","com.unity.modules.physics":"1.0.0"}}')
+    [IO.File]::WriteAllText("$Lab\ProjectSettings\ProjectVersion.txt", "m_EditorVersion: $(Split-Path (Split-Path (Split-Path $Unity)) -Leaf)")
+    foreach ($name in $Shaders) { Copy-Item -LiteralPath (Join-Path $Root "shader\$name") -Destination "$Lab\Assets" -Force }
+    foreach ($name in $Core) { Copy-Item -LiteralPath (Join-Path $Root "src\$name") -Destination "$Lab\Assets\Editor" -Force }
+    Copy-Item -LiteralPath (Join-Path $Root 'shader\BuildVoxelGiShader.cs'), (Join-Path $Root 'tests\GiTests.cs') -Destination "$Lab\Assets\Editor" -Force
+
+    $Log = Join-Path $Lab 'tests.log'
+    Write-Host 'Building shaders and running GPU tests (about a minute)...' -ForegroundColor Yellow
+    $Process = Start-Process -FilePath $Unity -WindowStyle Hidden -PassThru -ArgumentList (
+        '-batchmode -force-d3d11 -quit -projectPath "{0}" -executeMethod GiTests.All -logFile "{1}"' -f $Lab, $Log)
+    $null = $Process.Handle
+    if (!$Process.WaitForExit(420000)) { $Process.Kill(); throw "Unity did not finish in 7 minutes. See $Log" }
+    Select-String -LiteralPath $Log -Pattern '^GITEST ' -Encoding UTF8 | ForEach-Object { Write-Host "  $($_.Line.Substring(7))" }
+    $Problems = Select-String -LiteralPath $Log -Pattern 'Shader error|error CS|is not set|Kernel at index .* is invalid|temporary render texture .* not found'
+    if ($Process.ExitCode -ne 0 -or $Problems -or !(Select-String -LiteralPath $Log -Pattern '^GITEST PASSED' -Quiet)) {
+        $Problems | Select-Object -First 10 | ForEach-Object { Write-Host $_.Line -ForegroundColor Red }
+        throw "Shaders or tests failed. See $Log"
+    }
+    if ($Stale) {
+        Copy-Item -LiteralPath "$Lab\Build\tsvoxelgi.bundle" -Destination $Bundle -Force
+        [IO.File]::WriteAllText($Stamp, (Get-Stamp) + "`n")
+    }
+}
+
+# 3. DLL with the bundle from disk inside
+dotnet build $Csproj -c Release --nologo | Out-Host
+if ($LASTEXITCODE -ne 0) { throw 'dotnet build failed.' }
+$Dll = Join-Path $Root "bin\Release\netstandard2.1\$ModName.dll"
+$Stream = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes($Dll)).GetManifestResourceStream("$ModName.Shader")
+try {
+    if (!$Stream -or (Get-FileHash -InputStream $Stream).Hash -ne (Get-FileHash -LiteralPath $Bundle).Hash) { throw 'The DLL holds an old shader bundle.' }
+}
+finally { if ($Stream) { $Stream.Dispose() } }
+
+# 4. ZIP
+$Dist = Join-Path $Root 'dist'
+New-Item -ItemType Directory -Path $Dist -Force | Out-Null
+$ZipPath = Join-Path $Dist "$ModName-$Version.zip"
+$Part = "$ZipPath.tmp"
+if (Test-Path -LiteralPath $Part) { Remove-Item -LiteralPath $Part }
+$Zip = [IO.Compression.ZipFile]::Open($Part, [IO.Compression.ZipArchiveMode]::Create)
+try {
+    $Files = [ordered]@{
+        'manifest.json' = $ManifestPath
+        'README.md' = Join-Path $Root 'README.md'
+        'CHANGELOG.md' = Join-Path $Root 'CHANGELOG.md'
+        'LICENSE' = Join-Path $Root 'LICENSE'
+        'THIRD-PARTY-NOTICES.md' = Join-Path $Root 'THIRD-PARTY-NOTICES.md'
+        'icon.png' = Join-Path $Root 'package\icon.png'
+        "plugins/$ModName.dll" = $Dll
+    }
+    foreach ($File in $Files.GetEnumerator()) {
+        [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($Zip, $File.Value, $File.Key)
+    }
+}
+finally { $Zip.Dispose() }
+Move-Item -LiteralPath $Part -Destination $ZipPath -Force
+Write-Host "Packaged $ZipPath" -ForegroundColor Green
+if ($SkipGale) { return }
+
+# 5. Gale
+if (Get-Process -Name TaleSpire -ErrorAction SilentlyContinue) { throw 'Close TaleSpire before installing.' }
+$Plugins = Join-Path $env:APPDATA "com.kesomannen.gale\talespire\profiles\$ProfileName\BepInEx\plugins"
+$Target = Join-Path $Plugins $ModName
+# Up to 0.5.1 the mod was called TSVoxelGIprototipe. Two copies would light the board twice.
+Get-ChildItem -LiteralPath $Plugins -Recurse -File -Filter "$ModName*.dll" | Where-Object DirectoryName -ne $Target | ForEach-Object {
+    Rename-Item -LiteralPath $_.FullName -NewName "$($_.Name).disabled"
+    Write-Host "Disabled the old copy $($_.FullName)" -ForegroundColor Yellow
+}
+$GaleOpen = $null -ne (Get-Process -Name gale -ErrorAction SilentlyContinue)
+$Arguments = "--game talespire --profile `"$ProfileName`" --install `"$ZipPath`""
+if (!$GaleOpen) { $Arguments += ' --no-gui' }
+$Gale = Start-Process -FilePath $GaleExe -ArgumentList $Arguments -PassThru -WindowStyle Hidden
+$null = $Gale.Handle
+$Expected = (Get-FileHash -LiteralPath $Dll).Hash
+$Installed = $false
+for ($i = 0; $i -lt 100 -and !$Installed; $i++) {
+    Start-Sleep -Milliseconds 250
+    $InstalledDll = Join-Path $Target "$ModName.dll"
+    $InstalledManifest = Join-Path $Target 'manifest.json'
+    if (!(Test-Path -LiteralPath $InstalledDll) -or !(Test-Path -LiteralPath $InstalledManifest)) { continue }
+    try {
+        $Installed = (Get-FileHash -LiteralPath $InstalledDll).Hash -eq $Expected -and
+            (Get-Content -LiteralPath $InstalledManifest -Raw -Encoding UTF8 | ConvertFrom-Json).version_number -eq $Version
+    }
+    catch { }   # Gale is still writing
+}
+if (!$Gale.HasExited -and !$Gale.WaitForExit(3000)) { $Gale.Kill() }    # an open Gale took the job over
+if (!$Installed) { throw "Gale did not install v$Version into $Target." }
+Write-Host "Installed into Gale profile $ProfileName, SHA-256 $Expected" -ForegroundColor Green

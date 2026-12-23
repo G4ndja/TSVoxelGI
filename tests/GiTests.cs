@@ -123,7 +123,7 @@ internal sealed class Rig : IDisposable
         Sky(Color.black, Color.black, Color.black);
     }
 
-    private static T Find<T>(string name) where T : Object => AssetDatabase.LoadAssetAtPath<T>("Assets/GI/" + name);
+    private static T Find<T>(string name) where T : Object => AssetDatabase.LoadAssetAtPath<T>("Assets/" + name);
 
     public void Sky(Color sky, Color equator, Color ground)
     {
@@ -479,8 +479,15 @@ public static class GiTests
         Physics.autoSyncTransforms = true;
     }
 
+    private static bool _running;
+
+    /// <summary>Builds the shader bundle and runs everything. build.ps1 calls this.</summary>
+    public static void All() => Guard(() => { BuildVoxelGiShader.Build(); Logic(); Sources(); Changes(); Quality(); });
+
     private static void Guard(Action tests)
     {
+        if (_running) { tests(); return; }
+        _running = true;
         try { Start(); tests(); Log($"PASSED {_checks} checks"); }
         catch (Exception ex) { Log("FAILED " + ex.Message + "\n" + ex.StackTrace); EditorApplication.Exit(1); }
     }
@@ -789,4 +796,77 @@ public static class GiTests
         }
         Check(GiMath.NativeCone(Matrix4x4.TRS(Vector3.one, Quaternion.identity, Vector3.one * 10f), 5f).w == -2f, "Point light");
     });
+}
+
+/// <summary>Numbers and pictures for tuning. Not part of the build.</summary>
+public static class GiLab
+{
+    private static void Log(string text) => Debug.Log("GITEST " + text);
+
+    internal static void Village(Rig rig)
+    {
+        var random = new System.Random(5);
+        rig.Board.Box(new Vector3(-40, -0.5f, -40), new Vector3(40, 0, 40), new Color(0.16f, 0.2f, 0.08f));
+        rig.Board.Box(new Vector3(-40, 0, -2), new Vector3(40, 0.1f, 2), new Color(0.35f, 0.3f, 0.25f));
+        for (int i = 0; i < 14; ++i)
+        {
+            float x = -30 + i % 7 * 9, z = i < 7 ? 4 : -12, h = 3 + random.Next(3);
+            Color wall = new Color(0.5f, 0.45f, 0.35f), wood = new Color(0.25f, 0.13f, 0.06f), roof = new Color(0.4f, 0.08f, 0.05f);
+            rig.Board.Box(new Vector3(x, 0, z), new Vector3(x + 6, h, z + 0.25f), wall);
+            rig.Board.Box(new Vector3(x, 0, z + 7.75f), new Vector3(x + 6, h, z + 8), wall);
+            rig.Board.Box(new Vector3(x, 0, z), new Vector3(x + 0.25f, h, z + 8), wood);
+            rig.Board.Box(new Vector3(x + 5.75f, 0, z), new Vector3(x + 6, h, z + 8), wood);
+            rig.Board.Box(new Vector3(x - 0.5f, h, z - 0.5f), new Vector3(x + 6.5f, h + 0.5f, z + 8.5f), roof);
+            rig.Lamp(new Vector3(x + 3, 1.6f, i < 7 ? 3.4f : -3.4f), 5f, new Color(9, 3.2f, 0.4f));
+        }
+        for (int i = 0; i < 300; ++i)
+        {
+            float x = (float)random.NextDouble() * 60 - 30, z = (float)random.NextDouble() * 5 - 2.5f, s = 0.2f + (float)random.NextDouble() * 0.6f;
+            rig.Board.Box(new Vector3(x, 0, z), new Vector3(x + s, s, z + s), new Color(0.3f, 0.2f, 0.12f));
+        }
+        rig.Sky(new Color(0.07f, 0.075f, 0.11f), new Color(0.1f, 0.1f, 0.1f), new Color(0.025f, 0.025f, 0.025f));
+    }
+
+    public static void Cost()
+    {
+        PlayerSettings.colorSpace = ColorSpace.Linear;
+        try
+        {
+            foreach (float spacing in new[] { 1f, 1.5f })
+                using (var rig = new Rig(2560, 1440))
+                {
+                    Village(rig);
+                    rig.State.ProbeSpacing = spacing;
+                    rig.Look(new Vector3(-6, 14, -16), new Vector3(0, 0, 1));
+                    rig.Frames(300);
+                    double Time(Action frame, int n)
+                    {
+                        Rig.Read(rig.Camera.targetTexture);
+                        var clock = System.Diagnostics.Stopwatch.StartNew();
+                        for (int i = 0; i < n; ++i) frame();
+                        AsyncGPUReadback.Request(rig.Camera.targetTexture, 0, 0, 1, 0, 1, 0, 1).WaitForCompletion();
+                        return clock.Elapsed.TotalMilliseconds / n;
+                    }
+                    int before = rig.Traced;
+                    double with = Time(() => rig.Frames(1), 200);
+                    int traced = (rig.Traced - before) / 200;
+                    rig.Gi.Detach();
+                    double without = Time(() => rig.Camera.Render(), 200);
+                    Log($"2560x1440, {spacing} m: GI adds {with - without:F2} ms per frame ({without:F2} -> {with:F2}), {rig.Gi.Scheduler.VisibleCount} probes on screen of {rig.Gi.ProbeCount}, {traced} traced per frame");
+                }
+            using (var rig = new Rig(1280, 720))
+            {
+                Village(rig);
+                rig.State.ProbeSpacing = 1f;
+                rig.Look(new Vector3(-6, 9, -11), new Vector3(0, 0, 1));
+                rig.Frames(400);
+                rig.Save("village_before", rig.View(DebugViewMode.Before), 3f);
+                rig.Save("village_after", rig.View(DebugViewMode.Final), 3f);
+                rig.Save("village_gi", rig.View(DebugViewMode.GiOnly), 3f);
+                rig.Save("village_voxels", rig.View(DebugViewMode.Voxels), 1.5f);
+            }
+            Log("LAB DONE");
+        }
+        catch (Exception ex) { Log("FAILED " + ex); EditorApplication.Exit(1); }
+    }
 }

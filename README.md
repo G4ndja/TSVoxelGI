@@ -4,69 +4,69 @@
 
 ## English
 
-TSVoxelGI adds indirect lighting to TaleSpire on your screen. It uses a 3D grid of probes to estimate how much light reaches a surface from the sky, the sun and nearby lights. Walls and roofs can block that light. The prototype requires DirectX 11, compute shaders and deferred shading.
+Light in TaleSpire stops at the first surface it hits. With TSVoxelGI it bounces on: a campfire warms the whole cave wall, a room glows through its open door, and corners under a roof get dark.
+
+### Features
+
+- **Bounced light.** Torches, the sun and the sky light surfaces they do not reach directly. A red carpet tints the wall next to it.
+- **Darker interiors.** The game lights every place evenly from the sky. The mod keeps that light out of closed rooms and caves.
+- **Works with your lights.** Lamps in tiles and props count, and so do lights from TSDynamicLights.
+- **Follows the board.** Build, open a door or switch off a lamp, and the light adapts within a second or two.
+- **Only on your screen.** Nobody else needs the mod, and nothing is sent to them.
 
 ### Controls
 
-- Press **F8** or use the **Voxel GI** dock button. **Esc** closes the menu. You can rebind F8 in your mod manager’s config editor.
-- Hold **Before** to see the original image. Right-click a slider to restore its default. **EN / RU** changes the language.
-- **Ambient Replace** controls how much of the original ambient light the mod replaces. Until probes have usable data, the original lighting stays visible.
-- **Screen Cache** samples surface color. In HDR it also measures light on the visible face of a surface. Warm light from a wall or a bright emissive material can reach nearby objects. Turn this setting off to compare against sky, sun and local lights alone. The grid needs time to refill after switching.
-- **Re-Voxelize** rebuilds geometry and lighting. Use it to compare settings from a fresh start. Allow time for the probes to update.
-
-### Tuning and diagnostics
-
-Closer probe spacing improves spatial detail and increases memory use. For faster updates, reduce the radius or increase the number of probes per frame. The latter costs more GPU time. The footer estimates the frames per cycle for a stationary camera. At 1 m spacing, 32 m radius and 384 probes per frame, a full cycle takes about 235 frames.
-
-| View | What to look for |
-| --- | --- |
-| Final | The game with indirect lighting applied. |
-| GI Only | Indirect lighting before surface color and material occlusion. |
-| Voxels | Occupied cells and cached diffuse color. |
-| Confidence | White means full coverage. Black means the original ambient is preserved. |
-| Bias | Green means the sampling offset fits. Red means an obstacle shortened it. |
-
-For visual comparisons, keep the camera still. Compare **Final** with **Hold Before**, then inspect the same surface in **GI Only** and **Confidence**. A dark spot in GI Only with white confidence can be a real shadow. A black spot in both views indicates missing coverage.
+- **F8** or the **Voxel GI** button on the right side opens the menu. **Esc** closes it. Change the key in the config editor of your mod manager.
+- Hold **Hold: Before** to see the picture without the mod. Right-click a slider to reset it.
+- **Ambient Replace** sets how dark interiors get. Lower it if you cannot see the board.
+- **Check for flicker** watches the board for 10 seconds and saves a report with pictures. Do not move the camera.
 
 ### Installation
 
-Import the mod ZIP as a local mod in **Gale** or **r2modman**. The package keeps its original ID `TSVoxelGI` so previous settings carry over. For a local build with the GPU checks, run `.\build.ps1 -RebuildShader -SkipGale` in PowerShell with Unity 2021.3, TaleSpire and the configured BepInEx profile installed.
+Import the ZIP as a local mod in **Gale** or **r2modman**. Only you need it.
 
-## Русский
+### Good to know
 
-TSVoxelGI добавляет непрямое освещение в TaleSpire только на вашем экране. Мод расставляет в пространстве точки замера света, или пробы. По ним он оценивает, сколько света от неба, солнца и ближайших ламп попадает на поверхности с учётом стен и крыш. Прототипу нужны DirectX 11, вычислительные шейдеры и отложенный рендеринг.
-
-### Управление
-
-- **F8** или кнопка **Voxel GI** на боковой панели открывает меню. **Esc** закрывает его. Переназначить F8 можно в редакторе настроек менеджера модов.
-- Удерживайте **«До»**, чтобы увидеть исходную картинку. ПКМ по ползунку сбрасывает его значение. **EN / RU** меняет язык.
-- **Замена Ambient** задаёт долю фонового освещения, которую заменяет мод. Пока пробы не получили пригодных данных, сохраняется исходное освещение.
-- **Кэш экрана** уточняет цвет поверхности. В HDR мод также измеряет свет с видимой стороны объекта. Так тёплый свет от стены или светящегося материала попадает на соседние предметы. Для сравнения со светом только от неба, солнца и ламп выключите эту настройку. После переключения дайте сетке обновиться.
-- **Перевокселизировать** заново строит геометрию и пересчитывает свет. При сравнении настроек дождитесь обновления проб.
-
-### Настройка и диагностика
-
-Чем меньше шаг проб, тем подробнее освещение и тем больше требуется видеопамяти. Чтобы ускорить обновление, уменьшите радиус или увеличьте число проб на кадр. Второй способ увеличит нагрузку на видеокарту. Внизу окна показана примерная длительность цикла при неподвижной камере. При шаге 1 м, радиусе 32 м и бюджете 384 пробы на кадр полный обход занимает около 235 кадров.
-
-| Режим | Что показывает |
-| --- | --- |
-| Итог | Картинку игры с непрямым освещением. |
-| Только GI | Непрямой свет до применения цвета материала и его карты затенения. |
-| Воксели | Занятые ячейки и сохранённый цвет поверхности. |
-| Доверие к GI | Белый показывает полное покрытие пробами. На чёрных участках сохраняется исходный фоновый свет. |
-| Смещение | Зелёный означает полное смещение точки замера. Красный показывает, где смещение ограничено препятствием. |
-
-Для сравнения оставьте камеру неподвижной. Сравните «Итог» с исходной картинкой, удерживая «До». Затем проверьте то же место в режимах «Только GI» и «Доверие к GI». Тёмное пятно при белой маске доверия может быть настоящей тенью. Чёрное пятно в обоих режимах указывает на нехватку данных.
-
-### Установка
-
-Импортируйте ZIP как локальный мод в **Gale** или **r2modman**. Пакет сохранил прежнее имя `TSVoxelGI`, поэтому настройки переносятся при обновлении. Для локальной сборки с проверками на видеокарте выполните в PowerShell `.\build.ps1 -RebuildShader -SkipGale`. Понадобятся Unity 2021.3, TaleSpire и настроенный профиль BepInEx.
+- Needs DirectX 11 and a graphics card with some headroom. If the game gets slower, choose a **Spacing** of 2.0 in the **Adv** section.
+- Light is calculated around the place you look at, up to 32 or 40 metres away.
+- Up to version 0.5.1 the mod was called TSVoxelGIprototipe. Remove that copy: both together would light the board twice, so the new one does not start next to it.
 
 ---
 
-## Credits & License
+## Русский
 
-- Built-in `"Installed Mods:"` registration and modding flag support adapted from [SetInjectionFlag](https://github.com/TaleSpire-Modding/SetInjectionFlag) (`Barry Coding`, `HolloFox`, MIT).
-- Algorithms adapted from Dynamic Diffuse Global Illumination (*Majercik et al.*, JCGT 2019/2021), Octahedral Unit Vector Encoding (*Cigolle et al.*, JCGT 2014), 3D DDA (*Amanatides & Woo*, 1987), and 3-Axis GPU Voxelization (*Crassin & Green*, 2012).
-- See [THIRD-PARTY-NOTICES.md](https://github.com/G4ndja/TSVoxelGI/blob/main/THIRD-PARTY-NOTICES.md).
-- Licensed under the [MIT License](https://github.com/G4ndja/TSVoxelGI/blob/main/LICENSE).
+В TaleSpire свет заканчивается на первой поверхности. С TSVoxelGI он отражается дальше: костёр согревает всю стену пещеры, комната светится через открытую дверь, а в углах под крышей темнеет.
+
+### Возможности
+
+- **Отражённый свет.** Факелы, солнце и небо освещают и то, до чего не достают напрямую. Красный ковёр подкрашивает стену рядом.
+- **Тёмные помещения.** Игра одинаково подсвечивает небом любое место. Мод не пускает этот свет в закрытые комнаты и пещеры.
+- **Видит ваши светильники.** Учитываются лампы в тайлах и предметах, а также свет из TSDynamicLights.
+- **Следит за доской.** Постройте стену, откройте дверь или погасите лампу, и свет подстроится за секунду-две.
+- **Только на вашем экране.** Другим игрокам мод не нужен, и им ничего не передаётся.
+
+### Управление
+
+- **F8** или кнопка **Воксельный GI** справа открывает меню. **Esc** закрывает его. Сменить клавишу можно в редакторе настроек менеджера модов.
+- Удерживайте **Удерж.: До**, чтобы увидеть картинку без мода. ПКМ по ползунку возвращает исходное значение.
+- **Замена Ambient** задаёт, насколько темно в помещениях. Уменьшите её, если доску плохо видно.
+- **Проверить мерцание** 10 секунд следит за доской и сохраняет отчёт с картинками. Камеру в это время не двигайте.
+
+### Установка
+
+Импортируйте ZIP как локальный мод в **Gale** или **r2modman**. Мод нужен только вам.
+
+### Полезно знать
+
+- Нужны DirectX 11 и видеокарта с запасом. Если игра замедлилась, выберите **Шаг проб** 2.0 в разделе **Доп**.
+- Свет рассчитывается вокруг места, на которое вы смотрите, на расстоянии до 32 или 40 метров.
+- До версии 0.5.1 мод назывался TSVoxelGIprototipe. Удалите ту копию: вместе они осветили бы доску дважды, поэтому рядом с ней новая версия не запускается.
+
+---
+
+### Credits
+
+- Login screen entry adapted from [SetInjectionFlag](https://github.com/TaleSpire-Modding/SetInjectionFlag) by Barry Coding and HolloFox (MIT).
+- Light probes follow the DDGI papers by Zander Majercik and colleagues (JCGT 2019, 2021).
+
+[Third-party notices](https://github.com/G4ndja/TSVoxelGI/blob/main/THIRD-PARTY-NOTICES.md) · [MIT License](https://github.com/G4ndja/TSVoxelGI/blob/main/LICENSE)

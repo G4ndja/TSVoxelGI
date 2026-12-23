@@ -2,7 +2,7 @@
   "name": "TSVoxelGI",
   "version_number": "0.6.0",
   "website_url": "https://github.com/G4ndja/TSVoxelGI",
-  "description": "Vibecoded experimental Voxel-DDGI for TaleSpire on DirectX 11. Adds indirect sky, sun and torch lighting, indoor occlusion and live debug views. English and Russian controls.",
+  "description": "Vibecoded bounced light for TaleSpire. Torches, the sun and the sky light the surfaces around them, and closed rooms get dark. Runs only on your screen. Needs DirectX 11. EN/RU UI.",
   "dependencies": [
     "bbepisTaleSpire-BepInExPack-5.4.22"
   ]

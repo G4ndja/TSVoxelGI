@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.6.0
+
+### English
+
+- The light no longer flickers, wherever you look on the board.
+- The mod is now called TSVoxelGI. The old copy is switched off, and your light settings start fresh.
+- Rooms get their real colors right away, even before the camera has seen the walls. Building or opening a door no longer resets them.
+- Bounced light now has the same reach and brightness as the torch or sun it comes from. Dark stripes along walls and ceilings are gone.
+- New button: Check for flicker. It watches the board for 10 seconds and saves a report.
+
+### Русский
+
+- Свет больше не мерцает, куда бы вы ни смотрели на доске.
+- Мод теперь называется TSVoxelGI. Старая копия отключается, настройки света начинаются с чистого листа.
+- Комнаты сразу получают настоящие цвета, даже если камера ещё не видела стен. Стройка и открытые двери их не сбрасывают.
+- Отражённый свет теперь такой же дальности и яркости, как факел или солнце, от которых он идёт. Тёмных полос у стен и потолков больше нет.
+- Новая кнопка «Проверить мерцание» 10 секунд следит за доской и сохраняет отчёт.
+
 ## v0.5.1
 
 ### English

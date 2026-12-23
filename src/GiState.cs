@@ -43,7 +43,7 @@ namespace TSVoxelGI
             ViewBias = 0.16f;
             ProbeSpacing = 1.5f;
             GiRadius = 32;
-            ProbesPerFrame = 384;
+            ProbesPerFrame = 768;
             RaysPerProbe = 64;
             ProbeRelocation = true;
             ScreenColors = true;

@@ -15,6 +15,7 @@ namespace TSVoxelGI
     internal sealed class BoardGeometry : IVoxelSource, IDisposable
     {
         private const float EditDelay = 0.1f;           // edits come in groups
+        private const float RebuildInterval = 0.25f;    // while a board streams in, every frame brings something
         private const float StreamPollInterval = 0.25f;
         private const float LongestRetry = 8f;
 
@@ -63,7 +64,7 @@ namespace TSVoxelGI
         private ulong _lastGlobalId;
         private uint _lastLocalId;
         private int _lastSignature, _lastMeshCount = -1;
-        private float _nextPoll, _changeAt = -1f, _retryDelay = StreamPollInterval;
+        private float _nextPoll, _nextRebuild, _changeAt = -1f, _retryDelay = StreamPollInterval;
 
         public int ZoneCount => _visible.Count;
 
@@ -86,8 +87,9 @@ namespace TSVoxelGI
                 Schedule(now + _retryDelay);
                 _retryDelay = Mathf.Min(_retryDelay * 2f, LongestRetry);
             }
-            if (!newBoard && (_changeAt < 0f || now < _changeAt)) return false;
+            if (!newBoard && (_changeAt < 0f || now < _changeAt || now < _nextRebuild)) return false;
             _changeAt = -1f;
+            _nextRebuild = now + RebuildInterval;
             return true;
         }
 
