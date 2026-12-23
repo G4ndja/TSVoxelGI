@@ -3,7 +3,7 @@ using UnityEngine;
 using UnityEngine.UI;
 using Object = UnityEngine.Object;
 
-namespace TSVoxelGIprototipe
+namespace TSVoxelGI
 {
     /// <summary>
     /// Transparent top-most uGUI Canvas + GraphicRaycaster synced to the IMGUI window rectangle.

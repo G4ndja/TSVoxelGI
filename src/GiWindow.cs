@@ -2,7 +2,7 @@ using System;
 using UnityEngine;
 using Object = UnityEngine.Object;
 
-namespace TSVoxelGIprototipe
+namespace TSVoxelGI
 {
     /// <summary>
     /// Compact dark-slate bilingual (EN / RU) settings window for the Voxel-DDGI prototype.

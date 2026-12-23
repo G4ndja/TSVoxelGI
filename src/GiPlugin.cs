@@ -7,7 +7,7 @@ using UnityEngine;
 using UnityEngine.EventSystems;
 using UnityEngine.UI;
 
-namespace TSVoxelGIprototipe
+namespace TSVoxelGI
 {
     /// <summary>
     /// Execution order +1200 runs after TaleSpire AtmosphereApplier (0), TSDynamicWeather (-1000),
@@ -17,8 +17,8 @@ namespace TSVoxelGIprototipe
     [DefaultExecutionOrder(1200)]
     public sealed class GiPlugin : BaseUnityPlugin
     {
-        public const string PluginGuid = "com.g4ndja.tsvoxelgiprototipe";
-        public const string PluginName = "TSVoxelGIprototipe";
+        public const string PluginGuid = "com.g4ndja.talespire.voxelgi";
+        public const string PluginName = "TSVoxelGI";
         public const string PluginVersion = "0.5.1";
 
         private const float ConfigSaveDebounceSeconds = 0.4f;

@@ -1,5 +1,5 @@
 {
-  "name": "TSVoxelGIprototipe",
+  "name": "TSVoxelGI",
   "version_number": "0.5.1",
   "website_url": "https://github.com/G4ndja/TSVoxelGI",
   "description": "Vibecoded experimental Voxel-DDGI for TaleSpire on DirectX 11. Adds indirect sky, sun and torch lighting, indoor occlusion and live debug views. English and Russian controls.",

@@ -4,7 +4,7 @@ using TMPro;
 using UnityEngine.SceneManagement;
 using Object = UnityEngine.Object;
 
-namespace TSVoxelGIprototipe
+namespace TSVoxelGI
 {
     /// <summary>
     /// Standalone login-screen mod list registration compatible with SetInjectionFlag:

@@ -1,6 +1,6 @@
 using UnityEngine;
 
-namespace TSVoxelGIprototipe
+namespace TSVoxelGI
 {
     internal enum DebugViewMode
     {

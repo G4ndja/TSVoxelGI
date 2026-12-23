@@ -9,7 +9,7 @@ using UnityEngine;
 using UnityEngine.Rendering;
 using Object = UnityEngine.Object;
 
-namespace TSVoxelGIprototipe
+namespace TSVoxelGI
 {
     /// <summary>
     /// On-demand one-click GPU Frame Diagnostics Dumper (zero steady-state GPU/GC cost when idle).
@@ -300,7 +300,7 @@ namespace TSVoxelGIprototipe
         private void CompleteFrame0Capture(in SnapshotContext ctx)
         {
             string stamp = DateTime.Now.ToString("yyyyMMdd_HHmmss", CultureInfo.InvariantCulture);
-            _dumpDir = Path.Combine(Paths.ConfigPath, "TSVoxelGIprototipe_Dumps", stamp);
+            _dumpDir = Path.Combine(Paths.ConfigPath, "TSVoxelGI_Dumps", stamp);
 
             try
             {

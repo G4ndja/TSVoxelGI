@@ -5,7 +5,7 @@ using HarmonyLib;
 using UnityEngine;
 using Object = UnityEngine.Object;
 
-namespace TSVoxelGIprototipe
+namespace TSVoxelGI
 {
     /// <summary>
     /// Mounts a compact toggle icon into TaleSpire's right-side border dock (same native UIContainerContent

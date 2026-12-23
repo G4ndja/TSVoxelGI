@@ -8,7 +8,7 @@ Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 $Root = $PSScriptRoot
-$ModName = 'TSVoxelGIprototipe'
+$ModName = 'TSVoxelGI'
 $Csproj = Join-Path $Root "$ModName.csproj"
 $ManifestPath = Join-Path $Root 'package\manifest.json'
 $PluginCs = Join-Path $Root 'src\GiPlugin.cs'
@@ -164,7 +164,7 @@ if (-not $SkipGale) {
     if (Test-Path -LiteralPath $LegacyDir) {
         $legacy = Get-Item -LiteralPath $LegacyDir -Force
         if (!$legacy.PSIsContainer -or $legacy.Parent.FullName -ne (Resolve-Path -LiteralPath $GalePluginsDir).Path -or
-            $legacy.Name -ne 'LocalDev-TSVoxelGIprototipe' -or ($legacy.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            $legacy.Name -ne 'LocalDev-TSVoxelGI' -or ($legacy.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
             throw "Unexpected legacy directory $LegacyDir"
         }
         Remove-Item -LiteralPath $legacy.FullName -Recurse -Force

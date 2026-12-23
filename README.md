@@ -30,7 +30,7 @@ For visual comparisons, keep the camera still. Compare **Final** with **Hold Bef
 
 ### Installation
 
-Import the mod ZIP as a local mod in **Gale** or **r2modman**. The package keeps its original ID `TSVoxelGIprototipe` so previous settings carry over. For a local build with the GPU checks, run `.\build.ps1 -RebuildShader -SkipGale` in PowerShell with Unity 2021.3, TaleSpire and the configured BepInEx profile installed.
+Import the mod ZIP as a local mod in **Gale** or **r2modman**. The package keeps its original ID `TSVoxelGI` so previous settings carry over. For a local build with the GPU checks, run `.\build.ps1 -RebuildShader -SkipGale` in PowerShell with Unity 2021.3, TaleSpire and the configured BepInEx profile installed.
 
 ## Русский
 
@@ -60,7 +60,7 @@ TSVoxelGI добавляет непрямое освещение в TaleSpire т
 
 ### Установка
 
-Импортируйте ZIP как локальный мод в **Gale** или **r2modman**. Пакет сохранил прежнее имя `TSVoxelGIprototipe`, поэтому настройки переносятся при обновлении. Для локальной сборки с проверками на видеокарте выполните в PowerShell `.\build.ps1 -RebuildShader -SkipGale`. Понадобятся Unity 2021.3, TaleSpire и настроенный профиль BepInEx.
+Импортируйте ZIP как локальный мод в **Gale** или **r2modman**. Пакет сохранил прежнее имя `TSVoxelGI`, поэтому настройки переносятся при обновлении. Для локальной сборки с проверками на видеокарте выполните в PowerShell `.\build.ps1 -RebuildShader -SkipGale`. Понадобятся Unity 2021.3, TaleSpire и настроенный профиль BepInEx.
 
 ---
 

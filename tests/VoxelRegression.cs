@@ -2,7 +2,7 @@ using System;
 using System.IO;
 using System.Collections.Generic;
 using UnityEditor;
-using TSVoxelGIprototipe;
+using TSVoxelGI;
 using UnityEngine;
 using UnityEngine.Rendering;
 using Object = UnityEngine.Object;

@@ -12,7 +12,7 @@ using UnityEngine;
 using UnityEngine.Rendering;
 using Object = UnityEngine.Object;
 
-namespace TSVoxelGIprototipe
+namespace TSVoxelGI
 {
     [StructLayout(LayoutKind.Sequential)]
     internal struct GiPointLightGpu

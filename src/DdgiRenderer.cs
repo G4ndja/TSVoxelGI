@@ -5,7 +5,7 @@ using UnityEngine;
 using UnityEngine.Rendering;
 using Object = UnityEngine.Object;
 
-namespace TSVoxelGIprototipe
+namespace TSVoxelGI
 {
     /// <summary>
     /// Core Voxel-DDGI renderer for TaleSpire (DX11 SM5.0).
@@ -17,7 +17,7 @@ namespace TSVoxelGIprototipe
     /// </summary>
     internal sealed class DdgiRenderer : IDisposable
     {
-        private const string BundleResource = "TSVoxelGIprototipe.Shader";
+        private const string BundleResource = "TSVoxelGI.Shader";
         private const int MaxProbeXZ = 64;
         private const int MaxProbeY = 22;
         private const int MaxProbeCount = MaxProbeXZ * MaxProbeY * MaxProbeXZ;
